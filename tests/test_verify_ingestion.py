@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import chromadb
+import pytest
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -18,6 +19,11 @@ load_dotenv()
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data")).resolve()
 CHROMA_DIR = DATA_DIR / "chroma"
 COLLECTION_NAME = "percona_docs"
+
+pytestmark = pytest.mark.skipif(
+    not (CHROMA_DIR / "chroma.sqlite3").exists(),
+    reason="needs an ingested index (run percona-dk-ingest first)",
+)
 
 
 def get_collection() -> chromadb.Collection:
