@@ -25,6 +25,11 @@ Source = Literal["auto", "docs", "community", "all"]
 
 DEFAULT_COMMUNITY_PENALTY = 0.05
 
+# Each query asks for top_k * OVERFETCH_FACTOR chunks (at most OVERFETCH_CAP)
+# so that collapsing several chunks of one page still leaves top_k pages.
+OVERFETCH_FACTOR = 3
+OVERFETCH_CAP = 60
+
 NO_DOCS_NOTE = "No docs are indexed for version {version}; showing community results."
 
 _penalty_warned = False
@@ -94,6 +99,41 @@ def _query(collection, query: str, n: int, where: dict | None,
     ]
 
 
+# Forum page_url is <base>/t/<slug>/<topic>/<post> (community.py); every
+# post of a thread is one page for collapsing.
+_FORUM_SOURCE = "percona-forums"
+
+
+def _page_key(c: Candidate) -> str:
+    url = c.meta.get("page_url")
+    if not url:
+        return f"\0id:{c.id}"
+    if c.meta.get("source_repo") == _FORUM_SOURCE:
+        topic_url, _, post = url.rpartition("/")
+        if post.isdigit() and topic_url.rpartition("/")[2].isdigit():
+            return topic_url
+    return url
+
+
+def collapse_by_page(cands: list[Candidate], top_k: int) -> list[Candidate]:
+    """Keep the first (best) candidate per page, preserving order, and
+    return at most top_k. A page is a page_url, except that all posts of one
+    forum thread are one page (the best post's chunk and URL are kept).
+    Candidates without a page_url are never merged: each counts as its own
+    page."""
+    seen: set[str] = set()
+    out: list[Candidate] = []
+    for c in cands:
+        key = _page_key(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+        if len(out) >= top_k:
+            break
+    return out
+
+
 def search(
     collection,
     query: str,
@@ -107,26 +147,29 @@ def search(
     docs: official docs only (version filter applies). community: forum and
     blog only (version ignored). all: no source policy, version filter as
     before. auto: docs and community are queried separately, community gets
-    a rank penalty, and the two lists merge by rank_score.
+    a rank penalty, and the two lists merge by rank_score. Every mode
+    collapses to one result per page (best-ranked chunk) after merging.
     """
     # known_versions is rendered by the caller (note for unindexed versions);
     # retrieval itself needs only the filters.
+    n = min(top_k * OVERFETCH_FACTOR, OVERFETCH_CAP)
     if source == "docs":
-        return _query(collection, query, top_k, docs_where(version))
-    if source == "community":
-        return _query(collection, query, top_k, community_where())
-    if source == "all":
+        found = _query(collection, query, n, docs_where(version))
+    elif source == "community":
+        found = _query(collection, query, n, community_where())
+    elif source == "all":
         from percona_dk.shared import version_where
-        return _query(collection, query, top_k, version_where(version))
-    if source != "auto":
+        found = _query(collection, query, n, version_where(version))
+    elif source == "auto":
+        docs = _query(collection, query, n, docs_where(version))
+        community = _query(
+            collection, query, n, community_where(), _community_penalty()
+        )
+        found = sorted(docs + community, key=lambda c: c.rank_score,
+                       reverse=True)
+    else:
         raise ValueError(f"unknown source {source!r}")
-
-    docs = _query(collection, query, top_k, docs_where(version))
-    community = _query(
-        collection, query, top_k, community_where(), _community_penalty()
-    )
-    merged = sorted(docs + community, key=lambda c: c.rank_score, reverse=True)
-    return merged[:top_k]
+    return collapse_by_page(found, top_k)
 
 
 def to_chroma_shape(cands: list[Candidate]) -> dict:

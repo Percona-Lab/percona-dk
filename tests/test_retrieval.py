@@ -12,7 +12,10 @@ from chromadb import Documents, EmbeddingFunction, Embeddings
 from percona_dk import retrieval
 from percona_dk.retrieval import (
     COMMUNITY_SOURCES,
+    OVERFETCH_CAP,
+    OVERFETCH_FACTOR,
     Candidate,
+    collapse_by_page,
     community_where,
     docs_where,
     search,
@@ -50,9 +53,9 @@ class FakeEmbedding(EmbeddingFunction):
         return FakeEmbedding()
 
 
-def _meta(repo, version, path):
+def _meta(repo, version, path, page=None):
     return {"source_repo": repo, "version": version, "file_path": path,
-            "heading_hierarchy": "H", "page_url": f"https://x/{path}"}
+            "heading_hierarchy": "H", "page_url": f"https://x/{page or path}"}
 
 
 def _make(rows):
@@ -63,7 +66,8 @@ def _make(rows):
         metadata={"hnsw:space": "cosine"},
     )
     col.add(ids=[r[0] for r in rows], documents=[r[1] for r in rows],
-            metadatas=[_meta(r[2], r[3], r[0]) for r in rows])
+            metadatas=[_meta(r[2], r[3], r[0], r[4] if len(r) > 4 else None)
+                       for r in rows])
     return col
 
 
@@ -139,8 +143,11 @@ def test_source_community_ignores_version(col):
 def test_source_all_matches_previous_behaviour(col):
     q = "pxc bootstrap first node"
     old = col.query(query_texts=[q], n_results=6, where=version_where("8.4"))
+    expected = [c.id for c in collapse_by_page(
+        [Candidate(id=i, text="", meta=m) for i, m in
+         zip(old["ids"][0], old["metadatas"][0])], 6)]
     out = search(col, q, 6, "8.4", "all", KNOWN)
-    assert ids(out) == old["ids"][0]
+    assert ids(out) == expected
 
 
 def test_unindexed_version_returns_community_and_note(col):
@@ -165,3 +172,78 @@ def test_to_chroma_shape(col):
     shape = to_chroma_shape(out)
     assert set(shape) == {"ids", "documents", "metadatas", "distances"}
     assert all(len(v) == 1 and len(v[0]) == len(out) for v in shape.values())
+
+
+def _cand(i, page):
+    meta = {"page_url": page} if page is not None else {}
+    return Candidate(id=i, text="", meta=meta)
+
+
+def test_overfetch_constants():
+    assert (OVERFETCH_FACTOR, OVERFETCH_CAP) == (3, 60)
+
+
+def test_collapse_keeps_best_per_page():
+    cands = [_cand("a1", "A"), _cand("a2", "A"), _cand("b1", "B"),
+             _cand("a3", "A")]
+    assert ids(collapse_by_page(cands, 10)) == ["a1", "b1"]
+
+
+def test_collapse_returns_fewer_when_pages_run_out():
+    cands = [_cand(f"a{i}", "A") for i in range(3)] + [
+        _cand(f"b{i}", "B") for i in range(2)]
+    assert ids(collapse_by_page(cands, 5)) == ["a0", "b0"]
+
+
+def test_collapse_truncates_to_top_k():
+    cands = [_cand(f"p{i}", f"P{i}") for i in range(5)]
+    assert ids(collapse_by_page(cands, 2)) == ["p0", "p1"]
+
+
+def test_collapse_never_merges_missing_page_url():
+    cands = [_cand("x1", None), _cand("x2", ""), _cand("x3", None),
+             _cand("a1", "A")]
+    assert ids(collapse_by_page(cands, 10)) == ["x1", "x2", "x3", "a1"]
+
+
+def test_collapse_merges_posts_of_one_forum_thread():
+    def forum(cid, url):
+        return Candidate(id=cid, text="", meta={
+            "page_url": url, "source_repo": "percona-forums"})
+    t = "https://forums.percona.com/t/pt-table-checksum-chunk/2596"
+    cands = [forum("p3", f"{t}/3"), forum("p2", f"{t}/2"),
+             forum("o1", "https://forums.percona.com/t/other/77/1"),
+             forum("p1", f"{t}/1")]
+    out = collapse_by_page(cands, 10)
+    assert ids(out) == ["p3", "o1"]
+    assert out[0].meta["page_url"] == f"{t}/3"  # best post's URL is shown
+
+
+def test_collapse_keeps_docs_urls_ending_in_numbers():
+    cands = [Candidate(id=i, text="", meta={
+        "page_url": f"https://example.com/t/x/1/{i}", "source_repo": "r"})
+        for i in ("1", "2")]
+    assert ids(collapse_by_page(cands, 10)) == ["1", "2"]
+
+
+@pytest.mark.parametrize("source", ["auto", "docs", "community", "all"])
+def test_search_returns_distinct_pages(source):
+    rows = [(f"g{i}", "pxc galera bootstrap node", "percona/pxc-docs", "8.4",
+             "galera") for i in range(4)]
+    rows += [("o1", "pxc galera bootstrap other", "percona/pxc-docs", "8.4"),
+             ("f1", "pxc galera bootstrap node", "percona-forums", "", "t1"),
+             ("f2", "pxc galera bootstrap node", "percona-forums", "", "t1")]
+    out = search(_make(rows), "pxc galera bootstrap node", 3, None, source,
+                 KNOWN)
+    urls = [c.meta["page_url"] for c in out]
+    assert len(urls) == len(set(urls)) > 0
+
+
+def test_overfetch_reaches_past_duplicate_chunks():
+    rows = [(f"g{i}", "pxc galera bootstrap node", "percona/pxc-docs", "8.4",
+             "galera") for i in range(3)]
+    rows += [("o1", "pxc galera bootstrap", "percona/pxc-docs", "8.4"),
+             ("o2", "pxc galera", "percona/pxc-docs", "8.4")]
+    out = search(_make(rows), "pxc galera bootstrap node", 3, None, "docs",
+                 KNOWN)
+    assert len(out) == 3
