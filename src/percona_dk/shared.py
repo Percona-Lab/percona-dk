@@ -46,6 +46,8 @@ def format_search_markdown(
     results: dict,
     version: str | None,
     get_repo_versions: Callable[[], dict[str, list[str]]],
+    *,
+    known_versions: set[str] | None = None,
 ) -> str:
     """Render a chroma query result as the Markdown layout agents see.
 
@@ -77,6 +79,10 @@ def format_search_markdown(
         )
 
     output = "\n---\n".join(output_parts)
+
+    if version and known_versions is not None and version not in known_versions:
+        from percona_dk.retrieval import NO_DOCS_NOTE
+        output = NO_DOCS_NOTE.format(version=version) + "\n\n" + output
 
     # If any returned chunk is from a multi-version repo, hint that the
     # caller can scope to a specific version. Helps the model avoid

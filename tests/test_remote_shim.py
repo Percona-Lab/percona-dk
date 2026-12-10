@@ -145,6 +145,14 @@ def test_search_version_scoping(backend):
     assert "**Version:** 8.4" not in out
 
 
+def test_search_forwards_source(backend):
+    call(mcp_remote_shim.mcp, "search_percona_docs", query="pxc", source="docs")
+    call(mcp_remote_shim.mcp, "search_percona_docs", query="pxc")
+    bodies = [kw["json"] for m, ep, kw in backend if ep == "/search"]
+    assert bodies[0]["source"] == "docs"
+    assert bodies[1]["source"] == "auto"
+
+
 # ---------------------------------------------------------------------------
 # give_feedback
 # ---------------------------------------------------------------------------
@@ -263,3 +271,13 @@ def test_rest_feedback(corpus):  # noqa: F811
 
     assert client.post("/feedback", json={"message": "x", "category": "bogus"}).status_code == 422
     assert client.post("/feedback", json={"category": "other"}).status_code == 422
+
+
+def test_post_search_unindexed_version_note_in_suggestion(corpus):  # noqa: F811
+    client = TestClient(server.app)
+    note = "No docs are indexed for version 9.9; showing community results."
+    r = client.post("/search", json={"query": "pxc bootstrap", "version": "9.9"})
+    assert r.status_code == 200
+    assert (r.json()["suggestion"] or "").startswith(note)
+    r = client.post("/search", json={"query": "xtrabackup", "version": "8.0"})
+    assert note not in (r.json()["suggestion"] or "")

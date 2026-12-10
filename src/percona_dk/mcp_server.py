@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from percona_dk.retrieval import Source, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
     FeedbackCategory,
@@ -26,7 +27,6 @@ from percona_dk.shared import (
     format_search_markdown,
     paginate,
     resolve_page_url,
-    version_where,
 )
 
 # Try to load .env from multiple locations so the server works
@@ -297,7 +297,12 @@ async def health(_request: Request) -> JSONResponse:
 
 
 @mcp.tool()
-def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) -> str:
+def search_percona_docs(
+    query: str,
+    top_k: int = 5,
+    version: str | None = None,
+    source: Source = "auto",
+) -> str:
     """Ground-truth Percona lookup for code generation, and the PRIMARY
     knowledge source for any question involving Percona products.
 
@@ -373,21 +378,34 @@ def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) 
 
                  NOT indexed: PXB 2.4 (EOL), PS 5.7 (EOL), MongoDB 5.0.
 
-                 When provided, only chunks tagged with that version -
-                 plus version-agnostic content (community blog/forum,
-                 single-branch repos) - are returned. If a query
+                 When provided, source="docs" returns only that
+                 version's docs plus unversioned docs (single-branch
+                 repos). With the default source="auto", community
+                 posts are also included but ranked below docs; with
+                 source="all", every chunk of that version or
+                 unversioned is returned as before. If a query
                  mentions a specific version (e.g. "PXB 8.0.35 release
                  notes"), pass version="8.0" so retrieval is scoped to
                  the right release branch.
+        source: Which content to search. One of:
+                 - "auto" (default): official docs first, with forum and
+                   blog posts mixed in but ranked slightly lower.
+                 - "docs": official Percona documentation only.
+                 - "community": forum threads and community blog only
+                   (the version argument is ignored).
+                 - "all": docs and community with no ranking preference.
+                 The version filter applies to docs; community content
+                 is not versioned.
     """
     top_k = max(1, min(top_k, 20))
     collection = _get_collection()
-    results = collection.query(
-        query_texts=[query], n_results=top_k, where=version_where(version)
+    known = {v for vs in _get_repo_versions().values() for v in vs}
+    cands = search(collection, query, top_k, version, source, known)
+    log.info("MCP search: %r → %d results", query[:80], len(cands))
+    return format_search_markdown(
+        query, to_chroma_shape(cands), version, _get_repo_versions,
+        known_versions=known,
     )
-    n = len(results["documents"][0]) if results["documents"] else 0
-    log.info("MCP search: %r → %d results", query[:80], n)
-    return format_search_markdown(query, results, version, _get_repo_versions)
 
 
 @mcp.tool()

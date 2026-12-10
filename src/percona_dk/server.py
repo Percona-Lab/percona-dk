@@ -17,6 +17,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
+from percona_dk.retrieval import NO_DOCS_NOTE, Source, search as run_search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
     FeedbackCategory,
@@ -25,7 +26,6 @@ from percona_dk.shared import (
     format_search_markdown,
     paginate,
     resolve_page_url,
-    version_where,
 )
 
 # Find .env relative to repo root so the server works regardless of cwd.
@@ -145,10 +145,19 @@ class SearchRequest(BaseModel):
     version: str | None = Field(
         default=None,
         description=(
-            "Optional version filter (e.g. '8.0', '8.4', '7.0'). When set, "
-            "only chunks tagged with that version - plus version-agnostic "
-            "content (community blog/forum, single-branch repos) - are "
-            "returned."
+            "Optional version filter (e.g. '8.0', '8.4', '7.0'). With "
+            "source='docs': that version's docs plus unversioned docs. With "
+            "'auto' (default): community posts are also included, ranked "
+            "below docs. With 'all': previous behaviour."
+        ),
+    )
+    source: Source = Field(
+        default="auto",
+        description=(
+            "'auto' (default) ranks official docs above forum/blog posts; "
+            "'docs' returns docs only; 'community' returns forum/blog only "
+            "(version ignored); 'all' applies no source policy. The version "
+            "filter applies to docs."
         ),
     )
 
@@ -192,16 +201,20 @@ class HealthResponse(BaseModel):
 # Endpoints
 # ---------------------------------------------------------------------------
 
+def _known_versions() -> set[str]:
+    return {v for vs in _get_repo_versions().values() for v in vs}
+
+
 @app.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest):
     """Semantic search over Percona documentation. Returns top-k ranked chunks."""
     collection = _get_collection()
 
-    results = collection.query(
-        query_texts=[req.query],
-        n_results=req.top_k,
-        where=version_where(req.version),
+    cands = run_search(
+        collection, req.query, req.top_k, req.version, req.source,
+        _known_versions(),
     )
+    results = to_chroma_shape(cands)
 
     items: list[SearchResult] = []
     if results["documents"] and results["documents"][0]:
@@ -254,6 +267,8 @@ def search(req: SearchRequest):
     if repo_suggestion:
         suggestion_parts.append(repo_suggestion.strip())
 
+    if req.version and req.version not in _known_versions():
+        suggestion_parts.insert(0, NO_DOCS_NOTE.format(version=req.version))
     suggestion = "\n\n".join(suggestion_parts) if suggestion_parts else None
     return SearchResponse(query=req.query, results=items, suggestion=suggestion)
 
@@ -266,6 +281,13 @@ def search_get(
         description="Optional version filter (e.g. '8.0', '8.4', '7.0'), as for POST /search.",
     ),
     top_k: int = Query(default=5, description="Number of results (clamped to 1-20)."),
+    source: Source = Query(
+        default="auto",
+        description=(
+            "'auto' ranks docs above forum/blog; 'docs', 'community' "
+            "(version ignored) or 'all' as for POST /search."
+        ),
+    ),
 ):
     """Semantic search as Markdown, for agents that can only send GET.
 
@@ -275,14 +297,13 @@ def search_get(
         GET /search?q=pxc+bootstrap+first+node&version=8.4&top_k=5
     """
     top_k = max(1, min(top_k, 20))
-    results = _get_collection().query(
-        query_texts=[q],
-        n_results=top_k,
-        where=version_where(version),
+    known = _known_versions()
+    cands = run_search(_get_collection(), q, top_k, version, source, known)
+    log.info("GET search: %r → %d results", q[:80], len(cands))
+    body = format_search_markdown(
+        q, to_chroma_shape(cands), version, _get_repo_versions,
+        known_versions=known,
     )
-    n = len(results["documents"][0]) if results["documents"] else 0
-    log.info("GET search: %r → %d results", q[:80], n)
-    body = format_search_markdown(q, results, version, _get_repo_versions)
     return PlainTextResponse(body, media_type="text/markdown; charset=utf-8")
 
 
