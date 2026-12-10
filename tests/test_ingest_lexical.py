@@ -129,3 +129,18 @@ def test_rebuild_lexical_cli_without_collection(env, monkeypatch, capsys):
     assert exc.value.code == 1
     err = capsys.readouterr().err
     assert err.startswith("error: no collection") and err.count("\n") == 1
+
+
+def test_delete_removes_every_part_of_a_changed_file(env):
+    col, lex = env
+    body = "\n\n".join(f"para{i:03d} " + "x" * 300 for i in range(20))
+    chunks = ingest.chunk_markdown(
+        f"## Big\n\n{body}", "percona/psmysql-docs", "big.md", "8.4")
+    assert len(chunks) >= 2
+    chunks.append(_chunk("other.md", "unrelated"))
+    ingest._upsert_chunks(col, chunks)
+    assert col.count() == lex.count() == len(chunks)
+    assert ingest._delete_chunks_for_files(
+        col, "percona/psmysql-docs", ["big.md"], "8.4") == len(chunks) - 1
+    assert col.count() == lex.count() == 1
+    assert lex.search("para001", 5, "all", None) == []

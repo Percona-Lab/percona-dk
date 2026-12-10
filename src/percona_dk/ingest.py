@@ -229,6 +229,162 @@ def _build_page_url(repo_slug: str, file_path: str, version: str | None = None) 
     return f"{base}/{rel}.html"
 
 
+# ---------------------------------------------------------------------------
+# Splitting long sections
+# ---------------------------------------------------------------------------
+
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_RST_UNDERLINE_RE = re.compile(r"^([=\-~])\1{2,}\s*$")
+_SPLIT_SLACK = 3  # room for the "\n" and "\n\n" joins added to a later part
+
+
+def _section_heading(text: str) -> str:
+    """Return the section's heading line(s) to repeat on later parts, or ''."""
+    lines = text.split("\n", 2)
+    if lines[0].startswith("#"):
+        return lines[0].rstrip()
+    if len(lines) > 1 and lines[0].strip() and _RST_UNDERLINE_RE.match(lines[1]):
+        return f"{lines[0].rstrip()}\n{lines[1].rstrip()}"
+    return ""
+
+
+def _line_spans(text: str, start: int = 0, end: int | None = None) -> list[tuple[int, int]]:
+    """(start, end) offsets of each line in text[start:end], newline excluded."""
+    end = len(text) if end is None else end
+    spans, pos = [], start
+    while pos <= end:
+        nl = text.find("\n", pos, end)
+        stop = end if nl == -1 else nl
+        spans.append((pos, stop))
+        pos = stop + 1
+    return spans
+
+
+def _split_blocks(text: str) -> list[tuple[int, int]]:
+    """Offsets of blocks: paragraphs, whole code fences, whole tables."""
+    blocks: list[tuple[int, int]] = []
+    cur: tuple[int, int] | None = None
+    in_fence = False
+    in_table = False
+
+    def flush() -> None:
+        nonlocal cur
+        if cur:
+            blocks.append(cur)
+        cur = None
+
+    def add(span: tuple[int, int]) -> None:
+        nonlocal cur
+        cur = (cur[0] if cur else span[0], span[1])
+
+    for span in _line_spans(text):
+        line = text[span[0]:span[1]]
+        if in_fence:
+            add(span)
+            if _FENCE_RE.match(line):
+                in_fence = False
+                flush()
+            continue
+        if _FENCE_RE.match(line):
+            flush()
+            in_table = False
+            add(span)
+            in_fence = True
+            continue
+        if not line.strip():
+            flush()
+            in_table = False
+            continue
+        is_row = line.lstrip().startswith("|")
+        if is_row != in_table:
+            flush()
+            in_table = is_row
+        add(span)
+    flush()
+    return blocks
+
+
+def _split_oversized(text: str, block: tuple[int, int], limit: int) -> list[tuple[int, int]]:
+    """Split one block longer than `limit` at line boundaries (hard-slicing lines)."""
+    pieces: list[tuple[int, int]] = []
+    cur: tuple[int, int] | None = None
+    for ls, le in _line_spans(text, *block):
+        while le - ls > limit:
+            if cur:
+                pieces.append(cur)
+                cur = None
+            pieces.append((ls, ls + limit))
+            ls += limit
+        if cur and le - cur[0] > limit:
+            pieces.append(cur)
+            cur = (ls, le)
+        else:
+            cur = (cur[0] if cur else ls, le)
+    if cur:
+        pieces.append(cur)
+    return pieces
+
+
+def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS, overlap: int = 200) -> list[str]:
+    """Split a section into parts of at most ~max_chars instead of truncating it.
+
+    Splits at blank lines and never inside a fenced code block or a Markdown
+    table unless that block alone exceeds the limit (then at line boundaries).
+    Every part body is a verbatim slice of `text`, so part 0 is a prefix of it.
+    Each part after the first starts with the section's heading line followed
+    by the last `overlap` characters of the previous part, so parts stay
+    self-describing. A part is at most max_chars + overlap + len(heading).
+    """
+    if len(text) <= max_chars:
+        return [text]
+
+    heading = _section_heading(text)
+    budget = max(max_chars - _SPLIT_SLACK, 1)
+    units: list[tuple[int, int]] = []
+    for block in _split_blocks(text):
+        if block[1] - block[0] > budget:
+            units.extend(_split_oversized(text, block, budget))
+        else:
+            units.append(block)
+
+    bodies: list[str] = []
+    cur_s = cur_e = None
+    for us, ue in units:
+        if cur_s is not None and ue - cur_s > budget:
+            bodies.append(text[0 if not bodies else cur_s:cur_e])
+            cur_s = us
+        elif cur_s is None:
+            cur_s = us
+        cur_e = ue
+    if cur_s is not None:
+        bodies.append(text[0 if not bodies else cur_s:cur_e])
+
+    parts = [bodies[0]]
+    for prev, body in zip(bodies, bodies[1:]):
+        tail = prev[-overlap:] if overlap > 0 else ""
+        prefix = f"{heading}\n" if heading else ""
+        parts.append(f"{prefix}{tail}\n\n{body}" if tail else f"{prefix}{body}")
+    return parts
+
+
+def _make_chunks(
+    text: str, repo_slug: str, file_path: str, version_tag: str,
+    hierarchy: list[str], page_url: str,
+) -> list[dict]:
+    return [
+        {
+            "text": part,
+            "source_repo": repo_slug,
+            "version": version_tag,
+            "file_path": file_path,
+            "heading_hierarchy": list(hierarchy),
+            "page_url": page_url,
+            "part": n,
+        }
+        for n, part in enumerate(split_text(text))
+    ]
+
+
 def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | None = None) -> list[dict]:
     """Split a Markdown file into chunks at h2/h3 boundaries."""
     headings: list[tuple[int, int, str]] = []
@@ -242,16 +398,7 @@ def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | Non
         stripped = text.strip()
         if not stripped:
             return []
-        return [
-            {
-                "text": stripped[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": [],
-                "page_url": page_url,
-            }
-        ]
+        return _make_chunks(stripped, repo_slug, file_path, version_tag, [], page_url)
 
     chunks: list[dict] = []
     hierarchy: list[str] = []
@@ -266,30 +413,13 @@ def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | Non
         while len(hierarchy) < level - 1:
             hierarchy.append("")
         hierarchy = hierarchy[: level - 1] + [title]
-        chunks.append(
-            {
-                "text": section_text[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": list(hierarchy),
-                "page_url": page_url,
-            }
-        )
+        chunks.extend(_make_chunks(
+            section_text, repo_slug, file_path, version_tag, hierarchy, page_url))
 
     pre_heading_text = text[: headings[0][0]].strip()
     if pre_heading_text:
-        chunks.insert(
-            0,
-            {
-                "text": pre_heading_text[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": [],
-                "page_url": page_url,
-            },
-        )
+        chunks[0:0] = _make_chunks(
+            pre_heading_text, repo_slug, file_path, version_tag, [], page_url)
 
     return chunks
 
@@ -311,16 +441,7 @@ def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = N
         stripped = text.strip()
         if not stripped:
             return []
-        return [
-            {
-                "text": stripped[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": [],
-                "page_url": page_url,
-            }
-        ]
+        return _make_chunks(stripped, repo_slug, file_path, version_tag, [], page_url)
 
     chunks: list[dict] = []
     hierarchy: list[str] = []
@@ -335,30 +456,13 @@ def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = N
         while len(hierarchy) < level - 1:
             hierarchy.append("")
         hierarchy = hierarchy[: level - 1] + [title]
-        chunks.append(
-            {
-                "text": section_text[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": list(hierarchy),
-                "page_url": page_url,
-            }
-        )
+        chunks.extend(_make_chunks(
+            section_text, repo_slug, file_path, version_tag, hierarchy, page_url))
 
     pre_heading_text = text[: headings[0][0]].strip()
     if pre_heading_text:
-        chunks.insert(
-            0,
-            {
-                "text": pre_heading_text[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": [],
-                "page_url": page_url,
-            },
-        )
+        chunks[0:0] = _make_chunks(
+            pre_heading_text, repo_slug, file_path, version_tag, [], page_url)
 
     return chunks
 
@@ -586,6 +690,9 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
             id_key = f"{chunk['source_repo']}:{version_tag}:{chunk['file_path']}:{chunk['text'][:500]}"
         else:
             id_key = f"{chunk['source_repo']}:{chunk['file_path']}:{chunk['text'][:500]}"
+        part = int(chunk.get("part", 0) or 0)
+        if part:
+            id_key = f"{id_key}#p{part}"
         chunk_id = hashlib.sha256(id_key.encode()).hexdigest()
         if chunk_id in seen_ids:
             continue
@@ -599,6 +706,7 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
                 "file_path": chunk["file_path"],
                 "heading_hierarchy": " > ".join(chunk["heading_hierarchy"]),
                 "page_url": chunk["page_url"],
+                "part": part,
             }
         )
 
