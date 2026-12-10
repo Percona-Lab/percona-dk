@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk.retrieval import Source, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
@@ -172,6 +173,18 @@ def _get_collection() -> chromadb.Collection:
             client = chromadb.PersistentClient(path=str(CHROMA_DIR))
             _collection = client.get_collection(COLLECTION_NAME)
     return _collection
+
+
+_lexical: LexicalIndex | None = None
+
+
+def _get_lexical() -> LexicalIndex:
+    """Keyword index next to the collection. Each search opens it fresh
+    (read-only), so a re-ingest is picked up without a restart."""
+    global _lexical
+    if _lexical is None:
+        _lexical = LexicalIndex(lexical_path(CHROMA_DIR))
+    return _lexical
 
 
 def _warmup() -> None:
@@ -400,7 +413,8 @@ def search_percona_docs(
     top_k = max(1, min(top_k, 20))
     collection = _get_collection()
     known = {v for vs in _get_repo_versions().values() for v in vs}
-    cands = search(collection, query, top_k, version, source, known)
+    cands = search(collection, query, top_k, version, source, known,
+                   lexical=_get_lexical())
     log.info("MCP search: %r → %d results", query[:80], len(cands))
     return format_search_markdown(
         query, to_chroma_shape(cands), version, _get_repo_versions,

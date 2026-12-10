@@ -247,3 +247,208 @@ def test_overfetch_reaches_past_duplicate_chunks():
     out = search(_make(rows), "pxc galera bootstrap node", 3, None, "docs",
                  KNOWN)
     assert len(out) == 3
+
+
+# --- hybrid (dense + FTS5 keyword) ------------------------------------------
+
+def _dim(word):
+    return int(hashlib.md5(word.encode()).hexdigest(), 16) % 16
+
+
+def _colliders(target, count):
+    """Words that FakeEmbedding maps to the same dimension as `target`, so
+    they look identical to it in vector space but differ as keywords."""
+    out = []
+    for i in itertools.count():
+        w = f"zz{i}"
+        if _dim(w) == _dim(target):
+            out.append(w)
+            if len(out) == count:
+                return out
+
+
+def _lexical(tmp_path, rows):
+    from percona_dk.lexical import LexicalIndex
+    idx = LexicalIndex(tmp_path / "lexical.db")
+    idx.upsert([r[0] for r in rows], [r[1] for r in rows],
+               [_meta(r[2], r[3], r[0]) for r in rows])
+    return idx
+
+
+def _error_rows():
+    e_words = _colliders("error", 12)
+    n_words = _colliders("1205", 12)
+    rows = [(f"noise{i}", f"{e_words[i]} {n_words[i]}", "percona/psmysql-docs",
+             "8.4") for i in range(12)]
+    filler = ("lock wait timeout exceeded try restarting transaction "
+              "deadlock rollback innodb row locks held by another session")
+    rows.append(("err", f"ERROR 1205 (HY000): {filler}",
+                 "percona/psmysql-docs", "8.4"))
+    return rows
+
+
+def test_hybrid_finds_exact_string_dense_misses(tmp_path, monkeypatch):
+    rows = _error_rows()
+    col = _make(rows)
+    lex = _lexical(tmp_path, rows)
+    q = "ERROR 1205"
+    dense = col.query(query_texts=[q], n_results=len(rows))["ids"][0]
+    assert dense[-1] == "err"  # precondition: dense ranks it last
+    monkeypatch.setenv("HYBRID", "false")
+    assert "err" not in ids(search(col, q, 3, None, "auto", KNOWN, lexical=lex))
+    monkeypatch.setenv("HYBRID", "true")
+    out = search(col, q, 3, None, "auto", KNOWN, lexical=lex)
+    assert "err" in ids(out)
+    # displayed relevance stays the real cosine distance
+    real = dict(zip(dense, col.query(query_texts=[q],
+                                     n_results=len(rows))["distances"][0]))
+    for c in out:
+        assert c.distance == pytest.approx(real[c.id])
+
+
+def test_missing_lexical_db_falls_back(tmp_path, monkeypatch, caplog):
+    from percona_dk.lexical import LexicalIndex
+    monkeypatch.setattr(retrieval, "_lexical_missing_warned", False)
+    monkeypatch.setenv("HYBRID", "true")
+    col = _make(ROWS)
+    lex = LexicalIndex(tmp_path / "lexical.db")
+    q = "pxc bootstrap first node"
+    with caplog.at_level("WARNING", logger="percona_dk.retrieval"):
+        a = search(col, q, 4, None, "auto", KNOWN, lexical=lex)
+        b = search(col, q, 4, "8.4", "docs", KNOWN, lexical=lex)
+    assert ids(a) == ids(search(col, q, 4, None, "auto", KNOWN))
+    assert ids(b) == ids(search(col, q, 4, "8.4", "docs", KNOWN))
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+
+
+def test_lexical_ids_missing_from_chroma_are_skipped(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYBRID", "true")
+    col = _make(ROWS)
+    lex = _lexical(tmp_path, ROWS + [
+        ("ghost", "pxc bootstrap ERROR 1205", "percona/pxc-docs", "8.4")])
+    for source in ("auto", "docs", "all"):
+        out = search(col, "pxc bootstrap ERROR 1205", 6, None, source, KNOWN,
+                     lexical=lex)
+        assert "ghost" not in ids(out)
+        assert out
+
+
+def test_hybrid_respects_source_and_version(tmp_path, monkeypatch):
+    monkeypatch.setenv("HYBRID", "true")
+    col = _make(ROWS)
+    lex = _lexical(tmp_path, ROWS)
+    out = search(col, "pxc bootstrap", 6, "8.4", "docs", KNOWN, lexical=lex)
+    assert set(ids(out)) == {"d84a", "d84b", "pmm"}
+    out = search(col, "pxc bootstrap", 6, "8.4", "community", KNOWN,
+                 lexical=lex)
+    assert set(ids(out)) == {"f1", "f2"}
+
+
+def test_hybrid_sqlite_error_falls_back(tmp_path, monkeypatch, caplog):
+    import sqlite3
+    monkeypatch.setenv("HYBRID", "true")
+    col = _make(ROWS)
+    lex = _lexical(tmp_path, ROWS)
+
+    def boom(*a, **k):
+        raise sqlite3.DatabaseError("corrupt")
+
+    monkeypatch.setattr(lex, "search", boom)
+    q = "pxc bootstrap first node"
+    with caplog.at_level("WARNING", logger="percona_dk.retrieval"):
+        out = search(col, q, 4, None, "auto", KNOWN, lexical=lex)
+    assert ids(out) == ids(search(col, q, 4, None, "auto", KNOWN))
+    assert any("corrupt" in r.getMessage() for r in caplog.records)
+
+
+def test_community_rrf_weight_env(monkeypatch):
+    monkeypatch.setattr(retrieval, "_rrf_weight_warned", False)
+    monkeypatch.delenv("COMMUNITY_RRF_WEIGHT", raising=False)
+    assert retrieval._community_rrf_weight() == 0.7
+    monkeypatch.setenv("COMMUNITY_RRF_WEIGHT", "0.4")
+    assert retrieval._community_rrf_weight() == 0.4
+    for bad in ("abc", "nan", "inf", "-1"):
+        monkeypatch.setenv("COMMUNITY_RRF_WEIGHT", bad)
+        assert retrieval._community_rrf_weight() == 0.7
+
+
+def test_hybrid_flag_values(monkeypatch):
+    for v, want in (("1", True), ("true", True), ("YES", True),
+                    ("false", False), ("0", False), ("", False)):
+        monkeypatch.setenv("HYBRID", v)
+        assert retrieval._hybrid_enabled() is want
+    monkeypatch.delenv("HYBRID")
+    assert retrieval._hybrid_enabled() is False
+
+
+def _forum_exact_rows():
+    rows = [("forum1", "alpha beta gamma delta", "percona-forums", "")]
+    rows += [(f"d{i}", f"alpha filler{i} words{i} more{i} text{i}",
+              "percona/pxc-docs", "8.4") for i in range(8)]
+    return rows
+
+
+@pytest.mark.parametrize("source", ["auto", "docs"])
+@pytest.mark.parametrize("query", ["??", "--", '"""'])
+def test_hybrid_without_keyword_tokens_is_dense_only(tmp_path, monkeypatch,
+                                                     source, query):
+    rows = _forum_exact_rows()
+    col = _make(rows)
+    lex = _lexical(tmp_path, rows)
+    monkeypatch.setenv("HYBRID", "false")
+    dense = ids(search(col, query, 4, None, source, KNOWN, lexical=lex))
+    monkeypatch.setenv("HYBRID", "true")
+    assert ids(search(col, query, 4, None, source, KNOWN, lexical=lex)) == dense
+
+
+@pytest.mark.parametrize("source", ["auto", "docs"])
+def test_hybrid_without_keyword_hits_is_dense_only(tmp_path, monkeypatch,
+                                                   source):
+    # Exact-match forum chunk (distance 0) plus weak docs chunks: with no
+    # keyword hits, auto must keep Task 4's distance-plus-penalty merge.
+    rows = _forum_exact_rows()
+    col = _make(rows)
+    lex = _lexical(tmp_path, [("other", "unrelated", "percona/pxc-docs", "8.4")])
+    q = "alpha beta gamma delta"
+    monkeypatch.setenv("HYBRID", "false")
+    dense = ids(search(col, q, 4, None, source, KNOWN, lexical=lex))
+    if source == "auto":
+        assert dense[0] == "forum1"
+    monkeypatch.setenv("HYBRID", "true")
+    assert ids(search(col, q, 4, None, source, KNOWN, lexical=lex)) == dense
+
+
+@pytest.mark.parametrize("source", ["auto", "docs"])
+def test_hybrid_long_query(tmp_path, monkeypatch, source):
+    rows = _forum_exact_rows()
+    col = _make(rows)
+    lex = _lexical(tmp_path, rows)
+    monkeypatch.setenv("HYBRID", "true")
+    junk = ('?? -- """ ' * 300)[:2000]
+    monkeypatch.setenv("HYBRID", "false")
+    dense = ids(search(col, junk, 4, None, source, KNOWN, lexical=lex))
+    monkeypatch.setenv("HYBRID", "true")
+    assert ids(search(col, junk, 4, None, source, KNOWN, lexical=lex)) == dense
+    words = ("alpha filler3 AND OR NOT NEAR * ^ : " * 100)[:2000]
+    assert len(words) == 2000
+    out = search(col, words, 4, None, source, KNOWN, lexical=lex)
+    assert 0 < len(out) <= 4
+
+
+def test_hybrid_embeds_query_once(tmp_path, monkeypatch):
+    rows = _error_rows()
+    col = _make(rows)
+    lex = _lexical(tmp_path, rows)
+    monkeypatch.setenv("HYBRID", "true")
+    calls = []
+    orig = FakeEmbedding.__call__
+
+    def counting(self, input):
+        calls.append(list(input))
+        return orig(self, input)
+
+    monkeypatch.setattr(FakeEmbedding, "__call__", counting)
+    out = search(col, "ERROR 1205", 3, None, "auto", KNOWN, lexical=lex)
+    assert "err" in ids(out)
+    assert calls == [["ERROR 1205"]]

@@ -22,6 +22,8 @@ import chromadb
 import git
 from dotenv import load_dotenv
 
+from percona_dk.lexical import LexicalIndex, lexical_path
+
 # Find .env relative to repo root so CLI commands work regardless of cwd.
 _pkg_dir = Path(__file__).resolve().parent.parent.parent
 _env_dir = Path.cwd()  # default; updated if we find an actual .env
@@ -417,6 +419,105 @@ def _get_collection(create: bool = False) -> chromadb.Collection:
     return client.get_collection(name=COLLECTION_NAME)
 
 
+# Page size for --rebuild-lexical reads from the collection.
+LEXICAL_PAGE_SIZE = 5000
+
+
+def _lexical_index() -> LexicalIndex:
+    """Keyword index next to the collection (same ids as Chroma)."""
+    return LexicalIndex(lexical_path(CHROMA_DIR))
+
+
+# Set when the keyword index could not be built at the start of an ingest:
+# mirror writes are skipped for the rest of that run, so they cannot create
+# a partial lexical.db that servers would trust.
+_lexical_suspended = False
+
+
+def _lexical_write(op: str, fn, *args) -> None:
+    """Mirror a Chroma write into the keyword index. A failure is logged,
+    not raised: vector search keeps working and --rebuild-lexical repairs
+    the index."""
+    if _lexical_suspended:
+        return
+    try:
+        fn(*args)
+    except Exception as e:
+        log.error("Keyword index %s failed (%s); run "
+                  "`python -m percona_dk.ingest --rebuild-lexical`", op, e)
+
+
+def rebuild_lexical(collection: chromadb.Collection) -> int:
+    """Rebuild lexical.db from the collection without re-embedding.
+
+    Builds into a temp file next to the target and swaps it in with
+    os.replace, so servers never read a half-built index. Returns the
+    number of chunks indexed.
+    """
+    target = lexical_path(CHROMA_DIR)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    index = LexicalIndex(tmp)
+    total = 0
+    try:
+        while True:
+            page = collection.get(include=["documents", "metadatas"],
+                                  limit=LEXICAL_PAGE_SIZE, offset=total)
+            if not page["ids"]:
+                break
+            index.upsert(page["ids"], page["documents"], page["metadatas"])
+            total += len(page["ids"])
+            log.info("Keyword index: %d chunks", total)
+        if total == 0:
+            index.upsert([], [], [])  # still create an empty table
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return total
+
+
+def _prepare_lexical(collection: chromadb.Collection,
+                     collection_exists: bool) -> None:
+    """Make lexical.db match the collection before this ingest's writes.
+
+    New collection: drop any old lexical.db (its ids are gone) and start an
+    empty one. Existing collection without lexical.db (indexed before the
+    keyword index existed), or whose lexical.db row count differs from the
+    collection's (a failed mirror write, or a stray file such as one a
+    test run left): rebuild it from the collection. If that build
+    fails, no lexical.db is left behind and mirror writes are skipped for
+    this run, so servers stay on vector search instead of a partial index.
+    """
+    global _lexical_suspended
+    _lexical_suspended = False
+    index = _lexical_index()
+    if not collection_exists:
+        index.path.unlink(missing_ok=True)
+        _lexical_write("create", index.upsert, [], [], [])
+        return
+    if index.exists:
+        try:
+            have = index.count()
+        except Exception:  # unreadable file: rebuild it
+            have = -1
+        want = collection.count()
+        if have == want:
+            return
+        log.info("Keyword index has %d rows, collection %d chunks; "
+                 "rebuilding it", have, want)
+    else:
+        log.info("Keyword index missing; building it from the collection")
+    try:
+        rebuild_lexical(collection)
+    except Exception as e:
+        index.path.unlink(missing_ok=True)
+        _lexical_suspended = True
+        log.error("Keyword index build failed (%s); skipping keyword index "
+                  "writes for this ingest. Servers use vector search only "
+                  "until `python -m percona_dk.ingest --rebuild-lexical` "
+                  "succeeds", e)
+
+
 def _delete_chunks_for_files(
     collection: chromadb.Collection,
     repo_slug: str,
@@ -440,6 +541,7 @@ def _delete_chunks_for_files(
             )
             if results["ids"]:
                 collection.delete(ids=results["ids"])
+                _lexical_write("delete", _lexical_index().delete, results["ids"])
                 total_deleted += len(results["ids"])
         except Exception as e:
             log.warning("Could not delete chunks for %s@%s:%s: %s", repo_slug, version_tag, file_path, e)
@@ -462,6 +564,7 @@ def _delete_all_repo_chunks(
         )
         if results["ids"]:
             collection.delete(ids=results["ids"])
+            _lexical_write("delete", _lexical_index().delete, results["ids"])
             return len(results["ids"])
     except Exception as e:
         log.warning("Could not delete chunks for %s@%s: %s", repo_slug, version_tag, e)
@@ -518,6 +621,8 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
             documents=documents[i:end],
             metadatas=metadatas[i:end],
         )
+        _lexical_write("upsert", _lexical_index().upsert, ids[i:end],
+                       documents[i:end], metadatas[i:end])
 
     if _INTERACTIVE and total > 0:
         print("\033[2A\033[2K", end="", flush=True)
@@ -562,6 +667,8 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
     except Exception:
         collection = _get_collection(create=True)
         collection_exists = False
+
+    _prepare_lexical(collection, collection_exists)
 
     new_hashes: dict[str, dict[str, str]] = {}
     total_added = 0
@@ -672,6 +779,30 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
 
 def main():
     """CLI entrypoint for percona-dk-ingest."""
+    import argparse
+    import time
+
+    parser = argparse.ArgumentParser(prog="percona-dk-ingest")
+    parser.add_argument(
+        "--rebuild-lexical", action="store_true",
+        help="Rebuild the keyword index (lexical.db) from the existing "
+             "collection without re-embedding, then exit.")
+    args, _unknown = parser.parse_known_args()
+    if args.rebuild_lexical:
+        start = time.monotonic()
+        try:
+            collection = _get_collection(create=False)
+        except Exception as e:
+            print(f"error: no collection {COLLECTION_NAME!r} in {CHROMA_DIR} "
+                  f"({e}); run `python -m percona_dk.ingest` first",
+                  file=sys.stderr)
+            sys.exit(1)
+        n = rebuild_lexical(collection)
+        size = lexical_path(CHROMA_DIR).stat().st_size
+        print(f"Keyword index rebuilt: {n} chunks, {size / 1e6:.1f} MB, "
+              f"{time.monotonic() - start:.1f}s")
+        return
+
     from percona_dk.version_check import print_version_notice
     print_version_notice()
     result = ingest()
