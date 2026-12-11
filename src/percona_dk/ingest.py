@@ -60,6 +60,29 @@ def _files_marker() -> Path:
         return DATA_DIR / ".last_ingest_files.json"
     return DATA_DIR / f".last_ingest_files-{name}.json"
 
+# Version of the chunk text layout, stored in the files marker. When it
+# differs from the stored one, every indexed file counts as changed so the
+# next ingest re-chunks it. 2: context line (site > heading path).
+CHUNK_FORMAT = 2
+CHUNK_FORMAT_KEY = "__chunk_format__"
+
+
+def _load_stored_hashes(marker: Path) -> dict:
+    """File hashes of the last run; all marked stale when they were stored
+    under another CHUNK_FORMAT (or none)."""
+    if not marker.exists():
+        return {}
+    try:
+        stored = json.loads(marker.read_text())
+    except Exception:
+        return {}
+    if stored.pop(CHUNK_FORMAT_KEY, None) == CHUNK_FORMAT:
+        return stored
+    log.info("Chunk format changed; re-chunking every indexed file")
+    return {key: {path: "" for path in files}
+            for key, files in stored.items() if isinstance(files, dict)}
+
+
 def _parse_repos(raw: str) -> list[tuple[str, str | None]]:
     """Parse a comma-separated REPOS string into (slug, branch) pairs.
 
@@ -497,21 +520,60 @@ def _find_doc_files(repo_path: Path, doc_root: str = "") -> list[Path]:
     return sorted(set(files))
 
 
+# mkdocs configs that may hold the site name, most specific first
+# (mkdocs.yml often only INHERITs mkdocs-base.yml).
+_MKDOCS_CONFIGS = ("mkdocs-base.yml", "mkdocs.yml",
+                   "documentation/mkdocs-base.yml", "documentation/mkdocs.yml")
+_SITE_NAME_RE = re.compile(r"^site_name:[ \t]*(.*?)[ \t]*$", re.M)
+
+
+def _site_name(repo_path: Path) -> str:
+    """The docs site's name from its mkdocs config ("" if none)."""
+    for rel in _MKDOCS_CONFIGS:
+        cfg = repo_path / rel
+        if not cfg.is_file():
+            continue
+        m = _SITE_NAME_RE.search(cfg.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            name = m.group(1).strip().strip("'\"").strip()
+            if name:
+                return name
+    return ""
+
+
+def with_context(chunks: list[dict], site: str) -> list[dict]:
+    """New chunks whose text starts with a context line, "site > heading
+    path", so a section such as "Before you begin" carries its page title
+    and product into the embedding and the keyword index."""
+    out = []
+    for chunk in chunks:
+        parts = [p for p in [site, *chunk["heading_hierarchy"]] if p]
+        if not parts:
+            out.append(dict(chunk))
+            continue
+        out.append({**chunk, "text": f"{' > '.join(parts)}\n\n{chunk['text']}"})
+    return out
+
+
+def _chunk_file(repo_slug: str, repo_path: Path, rel_path: str,
+                version: str | None, site: str) -> list[dict]:
+    path = repo_path / rel_path
+    text = path.read_text(encoding="utf-8", errors="replace")
+    chunker = chunk_rst if path.suffix == ".rst" else chunk_markdown
+    return with_context(chunker(text, repo_slug, rel_path, version), site)
+
+
 def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) -> list[dict]:
     """Walk all doc files (.md, .rst) in a repo and return chunks."""
     all_chunks: list[dict] = []
     doc_files = _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, ""))
+    site = _site_name(repo_path)
     log.info("Found %d doc files in %s%s", len(doc_files), repo_slug, f"@{version}" if version else "")
     for doc_file in doc_files:
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue
-        text = doc_file.read_text(encoding="utf-8", errors="replace")
-        if doc_file.suffix == ".rst":
-            chunks = chunk_rst(text, repo_slug, rel_path, version)
-        else:
-            chunks = chunk_markdown(text, repo_slug, rel_path, version)
-        all_chunks.extend(chunks)
+        all_chunks.extend(_chunk_file(repo_slug, repo_path, rel_path, version, site))
     log.info("Collected %d chunks from %s%s", len(all_chunks), repo_slug, f"@{version}" if version else "")
     return all_chunks
 
@@ -783,13 +845,8 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
     # Load stored file hashes from last run. Keys are "slug" (single-branch)
     # or "slug@branch" (multi-version) so different branches have isolated
     # change-detection state.
-    stored_hashes: dict[str, dict[str, str]] = {}
     files_marker = _files_marker()
-    if files_marker.exists():
-        try:
-            stored_hashes = json.loads(files_marker.read_text())
-        except Exception:
-            pass
+    stored_hashes = _load_stored_hashes(files_marker)
 
     # Get or create ChromaDB collection
     try:
@@ -847,14 +904,11 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
 
             # Re-chunk and upsert changed files
             chunks: list[dict] = []
+            site = _site_name(repo_path)
             for file_path in changed:
-                full_path = repo_path / file_path
-                if full_path.exists():
-                    text = full_path.read_text(encoding="utf-8", errors="replace")
-                    if full_path.suffix == ".rst":
-                        chunks.extend(chunk_rst(text, repo_slug, file_path, branch))
-                    else:
-                        chunks.extend(chunk_markdown(text, repo_slug, file_path, branch))
+                if (repo_path / file_path).exists():
+                    chunks.extend(_chunk_file(repo_slug, repo_path, file_path,
+                                              branch, site))
 
             if chunks:
                 if _INTERACTIVE:
@@ -876,7 +930,8 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
                     print(f"\033[A\033[2K  [{idx}/{total_repos}] {label}  ({len(chunks)} chunks)", flush=True)
 
     # Persist updated file hashes (merge: keep repos not in this run unchanged)
-    merged_hashes = {**stored_hashes, **new_hashes}
+    merged_hashes = {**stored_hashes, **new_hashes,
+                     CHUNK_FORMAT_KEY: CHUNK_FORMAT}
     files_marker.parent.mkdir(parents=True, exist_ok=True)
     files_marker.write_text(json.dumps(merged_hashes))
 
