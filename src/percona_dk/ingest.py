@@ -22,6 +22,7 @@ import chromadb
 import git
 from dotenv import load_dotenv
 
+from percona_dk import models
 from percona_dk.lexical import LexicalIndex, lexical_path
 
 # Find .env relative to repo root so CLI commands work regardless of cwd.
@@ -49,8 +50,15 @@ _data_path = Path(_raw_data)
 DATA_DIR = (_env_dir / _data_path).resolve() if not _data_path.is_absolute() else _data_path.resolve()
 REPOS_DIR = DATA_DIR / "repos"
 CHROMA_DIR = DATA_DIR / "chroma"
-COLLECTION_NAME = "percona_docs"
-FILES_MARKER = DATA_DIR / ".last_ingest_files.json"
+
+
+def _files_marker() -> Path:
+    """Change-detection state, one file per collection (the default
+    collection keeps the historical name)."""
+    name = models.collection_name()
+    if name == models.BASE_COLLECTION:
+        return DATA_DIR / ".last_ingest_files.json"
+    return DATA_DIR / f".last_ingest_files-{name}.json"
 
 def _parse_repos(raw: str) -> list[tuple[str, str | None]]:
     """Parse a comma-separated REPOS string into (slug, branch) pairs.
@@ -517,10 +525,14 @@ def _get_collection(create: bool = False) -> chromadb.Collection:
     client = chromadb.PersistentClient(path=str(CHROMA_DIR))
     if create:
         return client.get_or_create_collection(
-            name=COLLECTION_NAME,
+            name=models.collection_name(),
             metadata={"hnsw:space": "cosine"},
+            embedding_function=models.embedding_function(),
         )
-    return client.get_collection(name=COLLECTION_NAME)
+    return client.get_collection(
+        name=models.collection_name(),
+        embedding_function=models.embedding_function(),
+    )
 
 
 # Page size for --rebuild-lexical reads from the collection.
@@ -529,7 +541,7 @@ LEXICAL_PAGE_SIZE = 5000
 
 def _lexical_index() -> LexicalIndex:
     """Keyword index next to the collection (same ids as Chroma)."""
-    return LexicalIndex(lexical_path(CHROMA_DIR))
+    return LexicalIndex(lexical_path(CHROMA_DIR, models.collection_name()))
 
 
 # Set when the keyword index could not be built at the start of an ingest:
@@ -558,7 +570,7 @@ def rebuild_lexical(collection: chromadb.Collection) -> int:
     os.replace, so servers never read a half-built index. Returns the
     number of chunks indexed.
     """
-    target = lexical_path(CHROMA_DIR)
+    target = lexical_path(CHROMA_DIR, models.collection_name())
     tmp = target.with_name(target.name + ".tmp")
     tmp.unlink(missing_ok=True)
     index = LexicalIndex(tmp)
@@ -762,9 +774,10 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
     # or "slug@branch" (multi-version) so different branches have isolated
     # change-detection state.
     stored_hashes: dict[str, dict[str, str]] = {}
-    if FILES_MARKER.exists():
+    files_marker = _files_marker()
+    if files_marker.exists():
         try:
-            stored_hashes = json.loads(FILES_MARKER.read_text())
+            stored_hashes = json.loads(files_marker.read_text())
         except Exception:
             pass
 
@@ -854,8 +867,8 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
 
     # Persist updated file hashes (merge: keep repos not in this run unchanged)
     merged_hashes = {**stored_hashes, **new_hashes}
-    FILES_MARKER.parent.mkdir(parents=True, exist_ok=True)
-    FILES_MARKER.write_text(json.dumps(merged_hashes))
+    files_marker.parent.mkdir(parents=True, exist_ok=True)
+    files_marker.write_text(json.dumps(merged_hashes))
 
     # Community content (blog + forum) — shares the same collection.
     community_stats = {}
@@ -901,12 +914,12 @@ def main():
         try:
             collection = _get_collection(create=False)
         except Exception as e:
-            print(f"error: no collection {COLLECTION_NAME!r} in {CHROMA_DIR} "
+            print(f"error: no collection {models.collection_name()!r} in {CHROMA_DIR} "
                   f"({e}); run `python -m percona_dk.ingest` first",
                   file=sys.stderr)
             sys.exit(1)
         n = rebuild_lexical(collection)
-        size = lexical_path(CHROMA_DIR).stat().st_size
+        size = lexical_path(CHROMA_DIR, models.collection_name()).stat().st_size
         print(f"Keyword index rebuilt: {n} chunks, {size / 1e6:.1f} MB, "
               f"{time.monotonic() - start:.1f}s")
         return

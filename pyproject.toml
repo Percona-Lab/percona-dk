@@ -31,6 +31,7 @@ percona-dk-mcp = "percona_dk.mcp_server:main"
 percona-dk-mcp-remote = "percona_dk.mcp_remote_shim:main"
 
 [project.optional-dependencies]
+quality = ["fastembed>=0.5,<1"]
 dev = [
     "pytest>=8.0",
     "httpx>=0.27",

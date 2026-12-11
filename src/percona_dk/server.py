@@ -18,6 +18,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk import models
 from percona_dk.retrieval import NO_DOCS_NOTE, Source, search as run_search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
@@ -54,7 +55,6 @@ _data_path = Path(_raw_data)
 DATA_DIR = (_env_dir / _data_path).resolve() if not _data_path.is_absolute() else _data_path.resolve()
 REPOS_DIR = DATA_DIR / "repos"
 CHROMA_DIR = DATA_DIR / "chroma"
-COLLECTION_NAME = "percona_docs"
 FEEDBACK_FILE = DATA_DIR / "feedback.jsonl"
 
 # ---------------------------------------------------------------------------
@@ -84,7 +84,10 @@ def _get_collection() -> chromadb.Collection:
     with _collection_lock:
         if _collection is None:
             client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-            _collection = client.get_collection(COLLECTION_NAME)
+            _collection = client.get_collection(
+                models.collection_name(),
+                embedding_function=models.embedding_function(),
+            )
     return _collection
 
 
@@ -96,7 +99,7 @@ def _get_lexical() -> LexicalIndex:
     (read-only), so a re-ingest is picked up without a restart."""
     global _lexical
     if _lexical is None:
-        _lexical = LexicalIndex(lexical_path(CHROMA_DIR))
+        _lexical = LexicalIndex(lexical_path(CHROMA_DIR, models.collection_name()))
     return _lexical
 
 
@@ -109,6 +112,7 @@ def _warmup() -> None:
         _get_repo_versions()
     except Exception:
         log.warning("Warmup failed; will retry on first request", exc_info=True)
+    models.preload_reranker()
 
 
 _repo_versions_cache: dict[str, list[str]] | None = None

@@ -15,6 +15,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Literal
 
+from percona_dk import models
 from percona_dk.lexical import LexicalIndex, LexicalSource, fts_query, rrf_scores
 
 log = logging.getLogger(__name__)
@@ -340,7 +341,13 @@ def search(
         found = [c for cands in dense for c in cands]
         if len(dense) > 1:
             found.sort(key=lambda c: c.rank_score, reverse=True)
-    return collapse_by_page(found, top_k)
+    return _finish(found, query, top_k)
+
+
+def _finish(found: list[Candidate], query: str,
+            top_k: int) -> list[Candidate]:
+    """Optional rerank (RERANKER), then one result per page."""
+    return collapse_by_page(models.rerank(query, found, top_k), top_k)
 
 
 def to_chroma_shape(cands: list[Candidate]) -> dict:

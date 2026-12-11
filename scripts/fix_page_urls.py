@@ -31,9 +31,9 @@ load_dotenv(os.getenv("DOTENV_PATH"))
 
 import chromadb  # noqa: E402
 
+from percona_dk import models  # noqa: E402
 from percona_dk.ingest import (  # noqa: E402
     CHROMA_DIR,
-    COLLECTION_NAME,
     _build_page_url,
 )
 
@@ -49,9 +49,10 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    col = chromadb.PersistentClient(path=str(CHROMA_DIR)).get_collection(COLLECTION_NAME)
+    col = chromadb.PersistentClient(path=str(CHROMA_DIR)).get_collection(
+        models.collection_name(), embedding_function=models.embedding_function())
     total = col.count()
-    print(f"collection {COLLECTION_NAME!r}: {total} chunks")
+    print(f"collection {models.collection_name()!r}: {total} chunks")
 
     changed_ids: list[str] = []
     changed_metas: list[dict] = []

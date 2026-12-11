@@ -34,8 +34,12 @@ _SCHEMA = (
 )
 
 
-def lexical_path(chroma_dir: Path) -> Path:
-    return chroma_dir.parent / "lexical.db"
+def lexical_path(chroma_dir: Path, collection: str = "percona_docs") -> Path:
+    """One keyword index per collection; the default collection keeps the
+    historical name `lexical.db`."""
+    if collection == "percona_docs":
+        return chroma_dir.parent / "lexical.db"
+    return chroma_dir.parent / f"lexical-{collection}.db"
 
 
 def fts_query(query: str) -> str | None:

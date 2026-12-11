@@ -144,3 +144,22 @@ def test_delete_removes_every_part_of_a_changed_file(env):
         col, "percona/psmysql-docs", ["big.md"], "8.4") == len(chunks) - 1
     assert col.count() == lex.count() == 1
     assert lex.search("para001", 5, "all", None) == []
+
+
+def test_lexical_path_per_collection(tmp_path):
+    chroma = tmp_path / "chroma"
+    assert lexical_path(chroma) == tmp_path / "lexical.db"
+    assert lexical_path(chroma, "percona_docs") == tmp_path / "lexical.db"
+    other = lexical_path(chroma, "percona_docs__bge")
+    assert other == tmp_path / "lexical-percona_docs__bge.db"
+
+
+def test_files_marker_per_collection(monkeypatch):
+    from percona_dk import ingest
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    default = ingest._files_marker()
+    assert default.name == ".last_ingest_files.json"
+    monkeypatch.setenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+    other = ingest._files_marker()
+    assert other != default
+    assert other.name == ".last_ingest_files-percona_docs__baai_bge_small_en_v1_5.json"
