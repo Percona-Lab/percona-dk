@@ -348,3 +348,37 @@ def test_give_feedback_description_warns_against_secrets():
             return tools["give_feedback"].description
     desc = asyncio.run(_desc())
     assert "Never include secrets or private data" in desc
+
+
+@pytest.mark.parametrize("old,new", [
+    ("https://docs.percona.com/percona-operator-for-mysql/pxc/backups-ondemand.html",
+     "https://docs.percona.com/percona-operator-for-xtradb-cluster/latest/backups-ondemand.html"),
+    ("https://docs.percona.com/percona-operator-for-xtradb-cluster/backups-ondemand.html",
+     "https://docs.percona.com/percona-operator-for-xtradb-cluster/latest/backups-ondemand.html"),
+    ("https://docs.percona.com/percona-operator-for-mysql/ps/expose.html",
+     "https://docs.percona.com/percona-operator-for-mysql/latest/expose.html"),
+    ("https://docs.percona.com/percona-operator-for-mysql/expose.html",
+     "https://docs.percona.com/percona-operator-for-mysql/latest/expose.html"),
+    ("https://docs.percona.com/percona-operator-for-mongodb/sharding.html",
+     "https://docs.percona.com/percona-operator-for-mongodb/latest/sharding.html"),
+    ("https://docs.percona.com/percona-operator-for-mysql/pxc/",
+     "https://docs.percona.com/percona-operator-for-xtradb-cluster/latest/"),
+    ("docs.percona.com/percona-operator-for-mongodb/RN/x.html",
+     "https://docs.percona.com/percona-operator-for-mongodb/latest/RN/x.html"),
+])
+def test_url_candidates_rewrite_legacy_operator_urls(old, new):
+    cands = url_candidates(old)
+    assert new in cands
+    assert cands.index(new) > 0  # the URL as given still comes first
+
+
+@pytest.mark.parametrize("url", [
+    "https://docs.percona.com/percona-operator-for-mongodb/latest/sharding.html",
+    "https://docs.percona.com/percona-operator-for-mongodb/1.21.0/sharding.html",
+    "https://docs.percona.com/percona-operator-for-postgresql/latest/standby.html",
+    "https://docs.percona.com/percona-server/8.4/a.html",
+])
+def test_url_candidates_leave_current_urls_alone(url):
+    assert not any("/latest/latest/" in c or "/latest/1." in c
+                   for c in url_candidates(url))
+    assert len(url_candidates(url)) == 3
