@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 from percona_dk import models
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk.mkdocs_text import MkdocsContext, load_context, render_text
+from percona_dk.mkdocs_text import RENDER_VERSION, MkdocsContext, load_context, render_text
 
 # Find .env relative to repo root so CLI commands work regardless of cwd.
 _pkg_dir = Path(__file__).resolve().parent.parent.parent
@@ -498,11 +498,21 @@ def _find_doc_files(repo_path: Path, doc_root: str = "") -> list[Path]:
     return sorted(set(files))
 
 
+_CTX_CACHE: dict[Path, MkdocsContext | None] = {}
+
+
+def _mkdocs_ctx(repo_path: Path) -> MkdocsContext | None:
+    """Render context for a repo, loaded once per ingest run."""
+    if repo_path not in _CTX_CACHE:
+        _CTX_CACHE[repo_path] = load_context(repo_path)
+    return _CTX_CACHE[repo_path]
+
+
 def _read_doc_text(doc_file: Path, ctx: MkdocsContext | None) -> str:
     """Read a doc file; Markdown goes through the mkdocs renderer."""
     text = doc_file.read_text(encoding="utf-8", errors="replace")
     if doc_file.suffix == ".md":
-        return render_text(text, ctx)
+        return render_text(text, ctx, str(doc_file.name))
     return text
 
 
@@ -510,7 +520,7 @@ def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) 
     """Walk all doc files (.md, .rst) in a repo and return chunks."""
     all_chunks: list[dict] = []
     doc_files = _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, ""))
-    ctx = load_context(repo_path)
+    ctx = _mkdocs_ctx(repo_path)
     log.info("Found %d doc files in %s%s", len(doc_files), repo_slug, f"@{version}" if version else "")
     for doc_file in doc_files:
         rel_path = str(doc_file.relative_to(repo_path))
@@ -529,7 +539,7 @@ def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) 
 def _scan_file_hashes(repo_slug: str, repo_path: Path) -> dict[str, str]:
     """Return {rel_path: sha256} for all tracked doc files in the repo."""
     hashes = {}
-    ctx = load_context(repo_path)
+    ctx = _mkdocs_ctx(repo_path)
     for doc_file in _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, "")):
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
@@ -541,9 +551,11 @@ def _scan_file_hashes(repo_slug: str, repo_path: Path) -> dict[str, str]:
             # the pages that use it. Pages the renderer leaves alone keep the
             # plain content hash.
             decoded = raw.decode("utf-8", errors="replace")
-            rendered = render_text(decoded, ctx)
+            rendered = render_text(decoded, ctx, rel_path)
             if rendered != decoded:
-                digest = hashlib.sha256(rendered.encode("utf-8"))
+                # RENDER_VERSION makes a future rule change re-embed these pages.
+                digest = hashlib.sha256(
+                    f"mkdocs-render-v{RENDER_VERSION}\n".encode() + rendered.encode("utf-8"))
         hashes[rel_path] = digest.hexdigest()
     return hashes
 
@@ -800,6 +812,7 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
     else:
         repo_specs = [r if isinstance(r, tuple) else (r, None) for r in repos]
     total_repos = len(repo_specs)
+    _CTX_CACHE.clear()
 
     # Load stored file hashes from last run. Keys are "slug" (single-branch)
     # or "slug@branch" (multi-version) so different branches have isolated
@@ -868,7 +881,7 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
 
             # Re-chunk and upsert changed files
             chunks: list[dict] = []
-            ctx = load_context(repo_path)
+            ctx = _mkdocs_ctx(repo_path)
             for file_path in changed:
                 full_path = repo_path / file_path
                 if full_path.exists():

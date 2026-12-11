@@ -38,6 +38,11 @@ class _ConfigLoader(yaml.SafeLoader):
 
 
 def _ignore_tag(loader, tag_suffix, node):  # noqa: ARG001
+    """Constructor for mkdocs-only tags such as ``!!python/name:...``.
+
+    Returning None means the tagged value is never evaluated or imported, so
+    loading a repo's config cannot execute anything.
+    """
     return None
 
 
@@ -56,7 +61,7 @@ def _load_yaml(path: Path) -> dict:
     try:
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)  # noqa: S506
     except (OSError, yaml.YAMLError) as exc:
-        log.debug("Cannot read %s: %s", path, exc)
+        log.warning("Cannot read %s, rendering without it: %s", path, exc)
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -127,6 +132,8 @@ class MkdocsContext:
     snippet_bases: list[Path]
     variables: dict = field(default_factory=dict)
     config: dict = field(default_factory=dict)
+    warned: set = field(default_factory=set)
+    current_source: str = ""
 
 
 _CONFIG_CANDIDATES = ("mkdocs.yml", "documentation/mkdocs.yml", "mkdocs.yaml")
@@ -192,7 +199,9 @@ def _read_snippet(spec: str, ctx: MkdocsContext) -> list[str] | None:
 
     for base in ctx.snippet_bases:
         candidate = (base / path_part).resolve()
-        if candidate.is_file() and candidate.is_relative_to(ctx.root):
+        # like pymdownx restrict_base_path: stay inside the base dir (and the repo)
+        if (candidate.is_file() and candidate.is_relative_to(base)
+                and candidate.is_relative_to(ctx.root)):
             break
     else:
         return None
@@ -262,12 +271,17 @@ def resolve_snippets(text: str, ctx: MkdocsContext, _depth: int = 0,
 
 def _include(spec: str, indent: str, ctx: MkdocsContext, depth: int,
              stack: tuple[str, ...]) -> list[str]:
+    # mkdocs-macros runs before snippets, so file names may hold {{ vars }}
+    spec = _subst_line(spec, [ctx.variables], keep_unresolved=True)
     if depth >= MAX_INCLUDE_DEPTH or spec in stack:
         log.debug("Snippet recursion stopped at %s", spec)
         return []
     lines = _read_snippet(spec, ctx)
     if lines is None:
-        log.debug("Snippet not found, dropped: %s", spec)
+        key = (ctx.current_source, spec)
+        if key not in ctx.warned:
+            ctx.warned.add(key)
+            log.warning("Snippet not found, dropped: %s (in %s)", spec, ctx.current_source or "?")
         return []
     nested = resolve_snippets("\n".join(lines), ctx, depth + 1, (*stack, spec))
     return _indent_lines(nested.split("\n"), indent) if nested else []
@@ -332,7 +346,34 @@ def _expand_includes(text: str, ctx: MkdocsContext, depth: int = 0) -> str:
     return _INCLUDE_RE.sub(repl, text)
 
 
-def _subst_line(line: str, scopes: list[dict]) -> str:
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+
+
+def _fence_flags(lines: list[str]) -> list[bool]:
+    """Per line: True if it is inside a fenced code block or is a fence line.
+
+    A fence line carrying an info string inside an open fence cannot close it
+    (CommonMark), but in the docs it almost always means the previous fence was
+    never closed, so it starts a new block instead of leaving the rest of the
+    page marked as code.
+    """
+    flags: list[bool] = []
+    fence: str | None = None
+    for line in lines:
+        m = _FENCE_LINE_RE.match(line)
+        if m is None:
+            flags.append(fence is not None)
+            continue
+        marker, info = m.group(1), m.group(2).strip()
+        flags.append(True)
+        if fence is None:
+            fence = marker
+        elif marker[0] == fence[0] and len(marker) >= len(fence):
+            fence = None if not info else marker
+    return flags
+
+
+def _subst_line(line: str, scopes: list[dict], keep_unresolved: bool = False) -> str:
     removed = False
 
     def repl(m: re.Match) -> str:
@@ -342,9 +383,13 @@ def _subst_line(line: str, scopes: list[dict]) -> str:
             value = _lookup(expr, scopes)
             if value is not None and not isinstance(value, (dict, list)):
                 return str(value)
+            if keep_unresolved:
+                return m.group(0)
             removed = True
             return ""
         if _CALL_OR_FILTER_RE.match(expr):
+            if keep_unresolved:
+                return m.group(0)
             removed = True
             return ""
         return m.group(0)  # not a Jinja expression (e.g. Go templates): keep
@@ -363,6 +408,25 @@ def _render_segment(text: str, scopes: list[dict]) -> str:
     text = _COMMENT_RE.sub("", text)
     text = _BLOCK_TAG_RE.sub("", text)
     return "\n".join(_subst_line(ln, scopes) for ln in text.split("\n"))
+
+
+def _render_outside_fences(text: str, scopes: list[dict]) -> str:
+    """Full macro clean-up on prose; inside fences only known variables change."""
+    lines = text.split("\n")
+    flags = _fence_flags(lines)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        j = i
+        while j < len(lines) and flags[j] == flags[i]:
+            j += 1
+        chunk = lines[i:j]
+        if flags[i]:
+            out.extend(_subst_line(ln, scopes, keep_unresolved=True) for ln in chunk)
+        else:
+            out.extend(_render_segment("\n".join(chunk), scopes).split("\n"))
+        i = j
+    return "\n".join(out)
 
 
 def resolve_macros(text: str, ctx: MkdocsContext) -> str:
@@ -389,7 +453,7 @@ def resolve_macros(text: str, ctx: MkdocsContext) -> str:
 
     text = _ESCAPED_RE.sub(lambda m: stash(m.group(2)), text)
     text = _RAW_RE.sub(lambda m: stash(m.group(1)), text)
-    text = _render_segment(text, scopes)
+    text = _render_outside_fences(text, scopes)
     return re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m.group(1))], text)
 
 
@@ -399,7 +463,6 @@ def resolve_macros(text: str, ctx: MkdocsContext) -> str:
 
 _ADMON_RE = re.compile(r"^(?P<indent>[ \t]*)(?:!!!|\?\?\?\+?)[ \t]*(?P<rest>.*?)[ \t]*$")
 _TAB_RE = re.compile(r"^(?P<indent>[ \t]*)===\+?[ \t]+\"(?P<title>[^\"]*)\"[ \t]*$")
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _TITLE_RE = re.compile(r"\"([^\"]*)\"\s*$")
 _ADMON_MODIFIERS = {"inline", "end"}
 
@@ -455,21 +518,11 @@ def flatten_blocks(text: str) -> str:
 
 def _flatten_lines(lines: list[str]) -> list[str]:
     out: list[str] = []
-    fence: str | None = None
+    flags = _fence_flags(lines)
     i = 0
     while i < len(lines):
         line = lines[i]
-        fm = _FENCE_RE.match(line)
-        if fm:
-            marker = fm.group(1)
-            if fence is None:
-                fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence):
-                fence = None
-            out.append(line)
-            i += 1
-            continue
-        if fence is not None:
+        if flags[i]:
             out.append(line)
             i += 1
             continue
@@ -495,10 +548,14 @@ def _flatten_lines(lines: list[str]) -> list[str]:
 # Entry point
 # ---------------------------------------------------------------------------
 
-def render_text(text: str, ctx: MkdocsContext | None) -> str:
-    """Return ``text`` with mkdocs build syntax resolved or flattened."""
+def render_text(text: str, ctx: MkdocsContext | None, source: str = "") -> str:
+    """Return ``text`` with mkdocs build syntax resolved or flattened.
+
+    ``source`` (the page path) is only used to say where a warning came from.
+    """
     if ctx is None:
         return text
+    ctx.current_source = source
     try:
         text = resolve_snippets(text, ctx)
         text = resolve_macros(text, ctx)

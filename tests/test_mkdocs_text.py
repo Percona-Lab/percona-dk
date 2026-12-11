@@ -183,3 +183,89 @@ def test_collect_chunks_and_hashes_use_rendered_text(repo):
     plain_raw = (repo / "docs/plain.md").read_bytes()
     assert hashes["docs/plain.md"] == hashlib.sha256(plain_raw).hexdigest()
     assert hashes["docs/page.md"] != hashlib.sha256((repo / "docs/page.md").read_bytes()).hexdigest()
+
+
+def test_fenced_code_keeps_unresolved_macros_and_tags(repo):
+    ctx = load_context(repo)
+    src = ("Use {{ missing }} here.\n\n```yaml\n{% if x %}\nname: {{ foo }}\nrel: {{ release }}\n"
+           "call: {{ f(1) }}\n{% endif %}\n```\n\nAfter {% if y %}tag")
+    out = render_text(src, ctx)
+    assert out == ("Use here.\n\n```yaml\n{% if x %}\nname: {{ foo }}\nrel: 8.4.13-13\n"
+                   "call: {{ f(1) }}\n{% endif %}\n```\n\nAfter tag")
+
+
+def test_tab_in_list_after_unclosed_fence(repo):
+    # real shape from k8spg custom-extensions.md: an earlier fence is never closed,
+    # the next fence opens with an info string
+    src = ('3. Copy:\n\n    ```bash\n    docker cp a b\n\n### Upload\n\n1. Export:\n\n    ```bash\n    export A=1\n    ```\n\n'
+           '        To encode:\n\n        === "in Linux"\n\n            For GNU/Linux:\n\n'
+           '            ```bash\n            echo x | base64\n            ```\n\n'
+           '        === "in macOS"\n\n            For Apple:\n')
+    out = render_text(src, load_context(repo))
+    assert "===" not in out
+    assert "        in Linux:" in out and "        in macOS:" in out
+    assert "        For GNU/Linux:" in out
+
+
+def test_absolute_and_traversal_snippets_dropped(repo, caplog):
+    ctx = load_context(repo)
+    assert render_text('--8<-- "/etc/passwd"\nok', ctx, "p.md") == "ok"
+    assert render_text('--8<-- "../../../etc/hostname"\nok', ctx, "p.md") == "ok"
+    assert render_text('--8<-- "../mkdocs.yml"\nok', ctx, "p.md") == "ok"
+
+
+def test_missing_snippet_warns_once_per_file(repo, caplog):
+    ctx = load_context(repo)
+    with caplog.at_level("WARNING", logger="percona_dk.mkdocs_text"):
+        render_text('--8<-- "nope.md"', ctx, "a.md")
+        render_text('--8<-- "nope.md"', ctx, "a.md")
+        render_text('--8<-- "nope.md"', ctx, "b.md")
+    msgs = [r.getMessage() for r in caplog.records if "not found" in r.getMessage()]
+    assert len(msgs) == 2 and "a.md" in msgs[0] and "b.md" in msgs[1]
+
+
+def test_python_name_tag_config_loads_without_importing(tmp_path):
+    _write(tmp_path, "mkdocs.yml",
+           "extra:\n  v: 1\nmarkdown_extensions:\n  - pymdownx.emoji:\n"
+           "      emoji_index: !!python/name:os.system\n      x: !!python/object/apply:os.system ['touch /nonexistent/x']\n")
+    ctx = load_context(tmp_path)
+    assert ctx is not None and ctx.variables["v"] == 1
+
+
+def test_broken_config_warns_and_does_not_abort(tmp_path, caplog):
+    _write(tmp_path, "mkdocs.yml", "extra: [unclosed\n  : :\n")
+    with caplog.at_level("WARNING", logger="percona_dk.mkdocs_text"):
+        ctx = load_context(tmp_path)
+    assert ctx is not None
+    assert any("Cannot read" in r.getMessage() for r in caplog.records)
+    assert render_text("# T\n\n!!! note\n    hi", ctx) == "# T\n\nNote:\nhi"
+
+
+def test_hash_changes_only_for_pages_using_a_changed_snippet(repo):
+    import hashlib
+
+    from percona_dk import ingest
+    _write(repo, "docs/uses.md", '# Uses\n\n--8<-- "get-help-snip.md"\n')
+    _write(repo, "docs/other.md", "# Other\n\nPlain page text.\n")
+    ingest._CTX_CACHE.clear()
+    before = ingest._scan_file_hashes("percona/psmysql-docs", repo)
+    _write(repo, "snippets/get-help-snip.md", "Changed help text.\n")
+    after = ingest._scan_file_hashes("percona/psmysql-docs", repo)
+    assert before["docs/uses.md"] != after["docs/uses.md"]
+    assert before["docs/other.md"] == after["docs/other.md"] == \
+        hashlib.sha256((repo / "docs/other.md").read_bytes()).hexdigest()
+
+
+def test_render_version_is_part_of_rendered_hash(repo, monkeypatch):
+    from percona_dk import ingest
+    _write(repo, "docs/uses.md", '# Uses\n\n--8<-- "get-help-snip.md"\n')
+    ingest._CTX_CACHE.clear()
+    h1 = ingest._scan_file_hashes("percona/psmysql-docs", repo)["docs/uses.md"]
+    monkeypatch.setattr(ingest, "RENDER_VERSION", 99)
+    h2 = ingest._scan_file_hashes("percona/psmysql-docs", repo)["docs/uses.md"]
+    assert h1 != h2
+
+
+def test_snippet_file_name_may_contain_a_variable(repo):
+    _write(repo, "snippets/RN8.4.13-13.md", "release body\n")
+    assert render_text('--8<-- "RN{{release}}.md"', load_context(repo)) == "release body"
