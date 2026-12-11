@@ -172,6 +172,8 @@ _REPO_URL_MAP: dict[str, tuple[str, str | None]] = {
     "percona/postgresql-docs":      ("postgresql", None),
     "percona/pbm-docs":             ("percona-backup-mongodb", ""),
     "percona/pmm-doc":              ("percona-monitoring-and-management", "3"),
+    # PMM 3 docs live in the product repo (pmm-doc is archived at PMM 2).
+    "percona/pmm":                  ("percona-monitoring-and-management", "3"),
     "percona/k8sps-docs":           ("percona-operator-for-mysql/ps", ""),
     "percona/k8spxc-docs":          ("percona-operator-for-mysql/pxc", ""),
     "percona/k8spsmdb-docs":        ("percona-operator-for-mongodb", ""),
@@ -479,18 +481,26 @@ def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = N
 # Walk repo and collect chunks
 # ---------------------------------------------------------------------------
 
-def _find_doc_files(repo_path: Path) -> list[Path]:
-    """Return all .md and .rst files in a repo, sorted."""
+# Product repos that hold their docs in a subfolder: only that folder is
+# indexed, not the code repo's READMEs and changelogs.
+_DOC_ROOTS: dict[str, str] = {
+    "percona/pmm": "documentation/docs",
+}
+
+
+def _find_doc_files(repo_path: Path, doc_root: str = "") -> list[Path]:
+    """Return all .md and .rst files under doc_root in a repo, sorted."""
+    base = repo_path / doc_root if doc_root else repo_path
     files = []
     for ext in DOC_EXTENSIONS:
-        files.extend(repo_path.rglob(ext))
+        files.extend(base.rglob(ext))
     return sorted(set(files))
 
 
 def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) -> list[dict]:
     """Walk all doc files (.md, .rst) in a repo and return chunks."""
     all_chunks: list[dict] = []
-    doc_files = _find_doc_files(repo_path)
+    doc_files = _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, ""))
     log.info("Found %d doc files in %s%s", len(doc_files), repo_slug, f"@{version}" if version else "")
     for doc_file in doc_files:
         rel_path = str(doc_file.relative_to(repo_path))
@@ -509,7 +519,7 @@ def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) 
 def _scan_file_hashes(repo_slug: str, repo_path: Path) -> dict[str, str]:
     """Return {rel_path: sha256} for all tracked doc files in the repo."""
     hashes = {}
-    for doc_file in _find_doc_files(repo_path):
+    for doc_file in _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, "")):
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue

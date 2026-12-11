@@ -228,8 +228,8 @@ def search_percona_docs(
         version: Optional product version to scope results to. Indexed
                  versions include:
                    - PS / PXC / PXB / PDMySQL: "9.7", "8.4", "8.0"
-                   - PSMDB: "8.0", "7.0", "6.0"
-                   - PostgreSQL distribution: "17", "16"
+                   - PSMDB: "8.3", "8.0", "7.0"
+                   - PostgreSQL distribution: "18", "17", "16"
                  Operator docs (k8sps/k8spxc/k8spsmdb/k8spg), PMM, PBM,
                  Toolkit, Valkey, pg_tde, pgsm, everest, etc. are
                  single-branch and ignore the version arg.
@@ -291,7 +291,7 @@ def get_percona_doc(
     Repos:
       - Multi-version (require `version`): psmysql-docs, pxc-docs,
         pxb-docs, pdmysql-docs, psmdb-docs, postgresql-docs.
-      - Single-branch (ignore `version`): pmm-doc, pbm-docs, k8sps-docs,
+      - Single-branch (ignore `version`): pmm, pbm-docs, k8sps-docs,
         k8spxc-docs, k8spsmdb-docs, k8spg-docs, percona-toolkit, pg_tde,
         pgsm-docs, pcsm-docs, percona-valkey-doc, ps-binlog-server-docs,
         proxysql-admin-tool-doc, pmm_dump_docs, repo-config-docs,

@@ -16,7 +16,7 @@ python -m percona_dk.eval --golden eval/golden.jsonl --mcp https://host/mcp \
 
 # only the repos a small local index contains
 python -m percona_dk.eval --golden eval/golden.jsonl --rest http://localhost:8000 \
-    --only-repos percona/psmysql-docs,percona/pxb-docs,percona/pmm-doc
+    --only-repos percona/psmysql-docs,percona/pxb-docs,percona/pmm
 
 # save the full report (metrics plus the URLs returned for every question)
 ... --out /path/to/report.json

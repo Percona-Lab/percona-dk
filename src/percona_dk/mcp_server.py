@@ -144,7 +144,7 @@ mcp = FastMCP(
         "Monitoring and Management (PMM), and the Percona Operators for "
         "MySQL / PXC / PostgreSQL / MongoDB on Kubernetes.\n\n"
         "VERSIONS: the indexed releases include 9.7, 8.4 and 8.0 for PS / "
-        "PXC / PXB / PDMySQL, 8.0, 7.0 and 6.0 for PSMDB, and 17 and 16 for "
+        "PXC / PXB / PDMySQL, 8.3, 8.0 and 7.0 for PSMDB, and 18, 17 and 16 for "
         "PostgreSQL; use this server for questions about any of them. Pass the "
         "`version` argument to search_percona_docs to scope results to a "
         "specific release when the question is version-sensitive (config "
@@ -348,7 +348,7 @@ def search_percona_docs(
 
     Indexes the official Percona doc repos (psmysql-docs, pxc-docs,
     pxb-docs, pdmysql-docs, psmdb-docs, postgresql-docs, pbm-docs,
-    pmm-doc, k8sps-docs, k8spxc-docs, k8spsmdb-docs, k8spg-docs,
+    pmm, k8sps-docs, k8spxc-docs, k8spsmdb-docs, k8spg-docs,
     pg_tde, pgsm-docs, pcsm-docs, percona-toolkit, percona-valkey-doc,
     proxysql-admin-tool-doc, ps-binlog-server-docs, pmm_dump_docs,
     repo-config-docs, everest-doc), plus Percona Community Blog and
@@ -387,8 +387,8 @@ def search_percona_docs(
         version: Optional product version to scope results to. Indexed
                  versions include:
                    - PS / PXC / PXB / PDMySQL: "9.7", "8.4", "8.0"
-                   - PSMDB: "8.0", "7.0", "6.0"
-                   - PostgreSQL distribution: "17", "16"
+                   - PSMDB: "8.3", "8.0", "7.0"
+                   - PostgreSQL distribution: "18", "17", "16"
                  Operator docs (k8sps/k8spxc/k8spsmdb/k8spg), PMM, PBM,
                  Toolkit, Valkey, pg_tde, pgsm, everest, etc. are
                  single-branch and ignore the version arg.
@@ -452,7 +452,7 @@ def get_percona_doc(
     Repos:
       - Multi-version (require `version`): psmysql-docs, pxc-docs,
         pxb-docs, pdmysql-docs, psmdb-docs, postgresql-docs.
-      - Single-branch (ignore `version`): pmm-doc, pbm-docs, k8sps-docs,
+      - Single-branch (ignore `version`): pmm, pbm-docs, k8sps-docs,
         k8spxc-docs, k8spsmdb-docs, k8spg-docs, percona-toolkit, pg_tde,
         pgsm-docs, pcsm-docs, percona-valkey-doc, ps-binlog-server-docs,
         proxysql-admin-tool-doc, pmm_dump_docs, repo-config-docs,
