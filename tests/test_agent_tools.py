@@ -67,6 +67,8 @@ FILES = {
     "percona_pxb-docs__8.0/docs/backup-overview.md": "# Backup overview\n\nXtraBackup 8.0 uses --backup.\n",
     "percona_pxb-docs__8.4/docs/backup-overview.md": "# Backup overview\n\nXtraBackup 8.4 uses --backup with redo log archiving.\n",
     "percona_percona-toolkit/docs/pt-online-schema-change.md": BIG_PAGE,
+    "percona_percona-toolkit/bin/pt-kill": (
+        "#!/usr/bin/env perl\nuse strict;\n\n=pod\n\n=head1 NAME\n\npt-kill - Kill queries.\n\n=cut\n\nmy $x = 1;\n"),
     "percona-forums/t/123/1.md": "# PXC node will not join\n\nCheck grastate.dat safe_to_bootstrap.\n",
     "percona-community-blog/posts/valkey-tips.md": "# Valkey tips\n\nUse io-threads.\n",
 }
@@ -176,6 +178,12 @@ def test_get_doc_by_repo_path_version_unchanged(corpus):
     assert "multiple indexed versions" in out
 
 
+def test_get_doc_pod_script_returns_markdown(corpus):
+    out = call_tool("get_percona_doc", repo="percona-toolkit", path="bin/pt-kill")
+    assert out.startswith("# pt-kill") and "Kill queries." in out
+    assert "use strict" not in out and "my $x" not in out
+
+
 def test_get_doc_requires_url_or_repo_and_path(corpus):
     assert call_tool("get_percona_doc").startswith("Error: Pass either `url`")
     assert call_tool("get_percona_doc", repo="pxb-docs").startswith("Error: Pass either `url`")
@@ -256,6 +264,47 @@ def test_get_search_version_scoping(corpus):
     assert "**Version:** 8.0" in text
     assert "**Version:** 8.4" not in text
     assert "Available versions" not in text  # no hint once the caller scoped
+
+
+def test_empty_results_note_same_on_every_surface(corpus, monkeypatch):
+    # source="docs" for an unindexed version with nothing to show: native
+    # MCP, GET /search and POST /search (suggestion, as the shim shows it)
+    # all carry the docs-only note.
+    monkeypatch.setattr(mcp_server, "search", lambda *a, **k: [])
+    monkeypatch.setattr(server, "run_search", lambda *a, **k: [])
+    note = "No docs are indexed for version 9.9; showing unversioned docs only."
+    tool = call_tool("search_percona_docs", query="xtrabackup", version="9.9",
+                     source="docs")
+    http = TestClient(server.app).get(
+        "/search", params={"q": "xtrabackup", "version": "9.9",
+                           "source": "docs"}).text
+    post = TestClient(server.app).post(
+        "/search", json={"query": "xtrabackup", "version": "9.9",
+                         "source": "docs"}).json()
+    assert tool.startswith(note) and http.startswith(note)
+    assert post["results"] == [] and post["suggestion"].startswith(note)
+
+
+@pytest.mark.parametrize("mod", [mcp_server, server])
+def test_repo_versions_not_cached_on_failure(corpus, monkeypatch, mod):
+    col = mod._collection
+
+    def broken():
+        raise RuntimeError("no index yet")
+    monkeypatch.setattr(mod, "_get_collection", broken)
+    assert mod._get_repo_versions() == {}
+    monkeypatch.setattr(mod, "_get_collection", lambda: col)
+    assert mod._get_repo_versions()["percona/pxb-docs"] == ["8.0", "8.4"]
+
+
+def test_background_refresh_resets_versions_cache(corpus, monkeypatch):
+    from percona_dk import ingest
+    monkeypatch.setattr(mcp_server, "_repo_versions_cache", {"stale": ["1"]})
+    monkeypatch.setattr(mcp_server, "_indexed_repos_cache", {"stale"})
+    monkeypatch.setattr(ingest, "ingest", lambda: {})
+    mcp_server._background_refresh()
+    assert "stale" not in mcp_server._get_repo_versions()
+    assert mcp_server._indexed_repos_cache is None
 
 
 def test_get_search_requires_q(corpus):

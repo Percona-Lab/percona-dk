@@ -197,10 +197,10 @@ The installer lets you choose which stacks to index. All repos are public Percon
 | **Kubernetes Operators** | `percona/k8spsmdb-docs` | Operator for MongoDB |
 | **Kubernetes Operators** | `percona/k8spg-docs` | Operator for PostgreSQL |
 | **OpenEverest** | `openeverest/everest-doc` | OpenEverest DBaaS Platform |
-| **Tools and PMM** | `percona/pmm-doc` | Percona Monitoring and Management |
+| **Tools and PMM** | `percona/pmm` | Percona Monitoring and Management (PMM 3) |
 | **Tools and PMM** | `percona/pmm_dump_docs` | PMM Dump |
 | **Tools and PMM** | `percona/proxysql-admin-tool-doc` | ProxySQL Admin Tool |
-| **Tools and PMM** | `percona/percona-toolkit` | Percona Toolkit (RST docs) |
+| **Tools and PMM** | `percona/percona-toolkit` | Percona Toolkit (per-tool POD in `bin/pt-*`, plus RST docs) |
 | **Tools and PMM** | `percona/repo-config-docs` | Percona Software Repositories |
 
 The MySQL stack and Tools are indexed by default. MongoDB, PostgreSQL, Kubernetes Operators, and OpenEverest are opt-in during installation.
@@ -320,6 +320,19 @@ Use cases this unlocks:
 
 If you just want the default single-user experience, stick with the stdio install from the Quick Start -- no flags needed.
 
+## Search tuning
+
+Search defaults can be overridden in `.env`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HYBRID` | on | Dense vectors plus FTS5 keyword search, fused with RRF. `0`/`false`/`no`/`off` turns it off; `1`/`true`/`yes`/`on` keeps it on; any other value keeps it on and logs a warning. Only runs when the keyword index exists, otherwise search is dense-only. |
+| `COMMUNITY_PENALTY` | `0.08` | Rank penalty applied to forum and blog hits against docs when searching all sources. |
+| `COMMUNITY_RRF_WEIGHT` | `0.7` | Factor on community lists in the hybrid fusion. |
+| `RERANKER` | `none` | Optional fastembed cross-encoder (needs the `quality` extra). |
+
+On the 100-question golden set over the full 82k-chunk index, recall@3 went from 0.49 (dense only, penalty 0.05) to 0.62 (hybrid, penalty 0.08) at p95 ~1.6 s. The reranker stays off by default: p95 reached 5.3 s and it lowered recall on top of hybrid. Trade-off: the golden set scores docs pages only, so forum and blog hits are under-valued; community still appears in the top 10 for 75 of 100 questions.
+
 ## Keeping docs up to date
 
 The MCP server **automatically syncs** docs in the background. On each startup, it checks when the last sync ran. If it's been more than 7 days (configurable), it pulls the latest from GitHub and re-embeds only the files that changed - all in the background so the server starts immediately. Existing data stays searchable during the sync.
@@ -397,7 +410,7 @@ The response is `{"id": "...", "category": "..."}`.
 
 ## How it works
 
-1. **Ingestion** (`percona-dk-ingest`): Shallow-clones each doc repo, walks all `.md` and `.rst` files, splits them at h2/h3 heading boundaries into chunks of ~500-800 tokens each. Metadata includes source repo, file path, heading hierarchy, and a constructed `docs.percona.com` URL.
+1. **Ingestion** (`percona-dk-ingest`): Shallow-clones each doc repo, walks all `.md` and `.rst` files (for Percona Toolkit also the POD manual embedded in each `bin/pt-*` script, converted to Markdown and indexed as one page per tool), splits them at h2/h3 heading boundaries into chunks of ~500-800 tokens each. Metadata includes source repo, file path, heading hierarchy, and a constructed `docs.percona.com` URL.
 
 2. **Embedding**: ChromaDB's built-in `all-MiniLM-L6-v2` model generates 384-dimensional embeddings locally. No external API calls.
 
