@@ -117,7 +117,7 @@ def clone_or_pull(repo_slug: str, branch: str | None = None) -> Path | None:
         if "repository not found" in stderr or "not found" in stderr:
             print(f"\n  ! Repo not found: {repo_slug}")
             print(f"    The repository https://github.com/{repo_slug} does not exist.")
-            print(f"    Check the repo name in your .env file and remove or correct it.\n")
+            print("    Check the repo name in your .env file and remove or correct it.\n")
         elif "remote branch" in stderr and "not found" in stderr:
             print(f"\n  ! Branch '{branch}' not found in {repo_slug}\n")
         else:

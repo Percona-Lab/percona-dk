@@ -1,0 +1,90 @@
+name: eval
+
+# Search-quality eval on a small index. Reports scores in the job summary;
+# it does not assert on them, so it never blocks a PR on low recall.
+
+on:
+  pull_request:
+    paths:
+      - "src/percona_dk/**"
+      - "eval/**"
+      - ".github/workflows/eval.yml"
+
+permissions:
+  contents: read
+
+env:
+  REPOS: percona/psmysql-docs:8.4,percona/pxb-docs:8.4,percona/pbm-docs
+  ONLY_REPOS: percona/psmysql-docs,percona/pxb-docs,percona/pbm-docs
+  INGEST_BLOG: "false"
+  INGEST_FORUM: "false"
+  DATA_DIR: ${{ github.workspace }}/.eval-data
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[dev]'
+
+      - name: Cache cloned docs repos
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DATA_DIR }}/repos
+          key: eval-repos-${{ hashFiles('.github/workflows/eval.yml') }}
+
+      - name: Cache Chroma embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/chroma
+          key: eval-chroma-model-v1
+
+      - name: Ingest
+        run: python -m percona_dk.ingest
+
+      - name: Start server
+        run: |
+          nohup python -m percona_dk.server > server.log 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -fsS http://localhost:8000/health > /dev/null; then exit 0; fi
+            sleep 2
+          done
+          echo "server did not become healthy" >&2
+          cat server.log >&2
+          exit 1
+
+      - name: Run eval
+        run: |
+          python -m percona_dk.eval \
+            --golden eval/golden.jsonl \
+            --rest http://localhost:8000 \
+            --only-repos "$ONLY_REPOS" \
+            --top-k 10 \
+            --out report.json > report.md
+          cat report.md
+          {
+            echo "## Search eval (small index: $REPOS)"
+            echo
+            cat report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: |
+            report.json
+            server.log
+          if-no-files-found: ignore
