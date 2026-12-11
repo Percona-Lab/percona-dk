@@ -19,6 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk.pod import load_doc_text
 from percona_dk import lifecycle, models
 from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
 from percona_dk.shared import (
@@ -565,7 +566,7 @@ def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, st
     except ValueError:
         return None, "Error: Invalid path."
 
-    return file_path.read_text(encoding="utf-8", errors="replace"), None
+    return load_doc_text(file_path), None
 
 
 @mcp.tool()

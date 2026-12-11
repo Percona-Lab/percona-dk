@@ -200,7 +200,7 @@ The installer lets you choose which stacks to index. All repos are public Percon
 | **Tools and PMM** | `percona/pmm` | Percona Monitoring and Management (PMM 3) |
 | **Tools and PMM** | `percona/pmm_dump_docs` | PMM Dump |
 | **Tools and PMM** | `percona/proxysql-admin-tool-doc` | ProxySQL Admin Tool |
-| **Tools and PMM** | `percona/percona-toolkit` | Percona Toolkit (RST docs) |
+| **Tools and PMM** | `percona/percona-toolkit` | Percona Toolkit (per-tool POD in `bin/pt-*`, plus RST docs) |
 | **Tools and PMM** | `percona/repo-config-docs` | Percona Software Repositories |
 
 The MySQL stack and Tools are indexed by default. MongoDB, PostgreSQL, Kubernetes Operators, and OpenEverest are opt-in during installation.
@@ -410,7 +410,7 @@ The response is `{"id": "...", "category": "..."}`.
 
 ## How it works
 
-1. **Ingestion** (`percona-dk-ingest`): Shallow-clones each doc repo, walks all `.md` and `.rst` files, splits them at h2/h3 heading boundaries into chunks of ~500-800 tokens each. Metadata includes source repo, file path, heading hierarchy, and a constructed `docs.percona.com` URL.
+1. **Ingestion** (`percona-dk-ingest`): Shallow-clones each doc repo, walks all `.md` and `.rst` files (for Percona Toolkit also the POD manual embedded in each `bin/pt-*` script, converted to Markdown and indexed as one page per tool), splits them at h2/h3 heading boundaries into chunks of ~500-800 tokens each. Metadata includes source repo, file path, heading hierarchy, and a constructed `docs.percona.com` URL.
 
 2. **Embedding**: ChromaDB's built-in `all-MiniLM-L6-v2` model generates 384-dimensional embeddings locally. No external API calls.
 

@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 
 from percona_dk import models
 from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk.pod import is_pod_script, load_doc_text
 
 # Find .env relative to repo root so CLI commands work regardless of cwd.
 _pkg_dir = Path(__file__).resolve().parent.parent.parent
@@ -202,7 +203,7 @@ def _build_page_url(repo_slug: str, file_path: str, version: str | None = None) 
     # Strip the repo's doc-source folder prefix. Most repos keep docs under
     # docs/ (or source/ for older Sphinx layouts); pg_tde uses
     # documentation/docs/. Most-specific prefix first.
-    for prefix in ("documentation/docs/", "docs/", "source/"):
+    for prefix in ("documentation/docs/", "docs/", "source/", "bin/"):
         if rel.startswith(prefix):
             rel = rel[len(prefix):]
             break
@@ -488,30 +489,48 @@ _DOC_ROOTS: dict[str, str] = {
 }
 
 
-def _find_doc_files(repo_path: Path, doc_root: str = "") -> list[Path]:
-    """Return all .md and .rst files under doc_root in a repo, sorted."""
+# Repos whose per-tool documentation is POD inside executable scripts. Each
+# listed folder's scripts are indexed as one page per tool (bin/pt-kill ->
+# <slug>/pt-kill.html). Symlinked aliases are skipped.
+_POD_DIRS: dict[str, str] = {
+    "percona/percona-toolkit": "bin",
+}
+
+
+# Scripts with POD but no published page (docs.percona.com 404s), so no valid URL.
+_POD_NO_PAGE = frozenset({"pt-mongodb-stalk"})
+
+
+def _find_doc_files(repo_path: Path, doc_root: str = "", pod_dir: str = "") -> list[Path]:
+    """Return all .md/.rst files under doc_root, plus POD scripts in pod_dir, sorted."""
     base = repo_path / doc_root if doc_root else repo_path
     files = []
     for ext in DOC_EXTENSIONS:
         files.extend(base.rglob(ext))
+    if pod_dir and (repo_path / pod_dir).is_dir():
+        files.extend(f for f in (repo_path / pod_dir).iterdir()
+                     if is_pod_script(f) and f.name not in _POD_NO_PAGE)
     return sorted(set(files))
+
+
+def chunk_file(path: Path, repo_slug: str, rel_path: str, version: str | None = None) -> list[dict]:
+    """Read one doc file and chunk it by type (.rst, POD script, else Markdown)."""
+    text = load_doc_text(path)
+    if path.suffix == ".rst":
+        return chunk_rst(text, repo_slug, rel_path, version)
+    return chunk_markdown(text, repo_slug, rel_path, version)
 
 
 def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) -> list[dict]:
     """Walk all doc files (.md, .rst) in a repo and return chunks."""
     all_chunks: list[dict] = []
-    doc_files = _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, ""))
+    doc_files = _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, ""), _POD_DIRS.get(repo_slug, ""))
     log.info("Found %d doc files in %s%s", len(doc_files), repo_slug, f"@{version}" if version else "")
     for doc_file in doc_files:
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue
-        text = doc_file.read_text(encoding="utf-8", errors="replace")
-        if doc_file.suffix == ".rst":
-            chunks = chunk_rst(text, repo_slug, rel_path, version)
-        else:
-            chunks = chunk_markdown(text, repo_slug, rel_path, version)
-        all_chunks.extend(chunks)
+        all_chunks.extend(chunk_file(doc_file, repo_slug, rel_path, version))
     log.info("Collected %d chunks from %s%s", len(all_chunks), repo_slug, f"@{version}" if version else "")
     return all_chunks
 
@@ -519,7 +538,7 @@ def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) 
 def _scan_file_hashes(repo_slug: str, repo_path: Path) -> dict[str, str]:
     """Return {rel_path: sha256} for all tracked doc files in the repo."""
     hashes = {}
-    for doc_file in _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, "")):
+    for doc_file in _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, ""), _POD_DIRS.get(repo_slug, "")):
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue
@@ -850,11 +869,7 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
             for file_path in changed:
                 full_path = repo_path / file_path
                 if full_path.exists():
-                    text = full_path.read_text(encoding="utf-8", errors="replace")
-                    if full_path.suffix == ".rst":
-                        chunks.extend(chunk_rst(text, repo_slug, file_path, branch))
-                    else:
-                        chunks.extend(chunk_markdown(text, repo_slug, file_path, branch))
+                    chunks.extend(chunk_file(full_path, repo_slug, file_path, branch))
 
             if chunks:
                 if _INTERACTIVE:

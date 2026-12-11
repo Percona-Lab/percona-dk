@@ -19,6 +19,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk.pod import load_doc_text
 from percona_dk import lifecycle, models
 from percona_dk.retrieval import (
     Source,
@@ -472,7 +473,7 @@ def _document_page(repo: str, path: str, version: str | None, max_chars: int, of
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid path")
 
-    content = file_path.read_text(encoding="utf-8", errors="replace")
+    content = load_doc_text(file_path)
     if offset > 0 and offset >= len(content):
         raise HTTPException(
             status_code=400,

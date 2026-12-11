@@ -1,0 +1,134 @@
+"""POD -> Markdown conversion and its use in ingest."""
+from pathlib import Path
+
+from percona_dk import ingest
+from percona_dk.pod import extract_pod, is_pod_script, load_doc_text, pod_to_markdown
+
+
+def md(pod: str, title: str | None = None) -> str:
+    return pod_to_markdown(pod, title=title)
+
+
+def test_extract_pod_ignores_perl_code():
+    src = (
+        "#!/usr/bin/env perl\nuse strict;\nmy $x = 1;\n\n"
+        "=pod\n\n=head1 NAME\n\nfoo - bar\n\n=cut\n\nprint 'hi';\n"
+        "\n=head1 AFTER\n\ntext\n\n=cut\n\nsub x { 1 }\n"
+    )
+    pod = extract_pod(src)
+    assert "use strict" not in pod and "print 'hi'" not in pod and "sub x" not in pod
+    assert "foo - bar" in pod and "AFTER" in pod
+
+
+def test_headings_and_title():
+    out = md("=head1 NAME\n\nfoo - bar\n\n=head1 OPTIONS\n\n=head2 Sub\n\nx\n\n=head3 Deep\n\ny\n", title="foo")
+    lines = out.splitlines()
+    assert lines[0] == "# foo"
+    assert "## OPTIONS" in lines and "### Sub" in lines and "#### Deep" in lines
+    assert "## NAME" not in lines
+
+
+def test_option_items_and_paragraphs():
+    out = md("=over\n\n=item --max-lag=m\n\nType: time; default 1s\n\nPause when lag exceeds.\n\n=back\n")
+    assert "- **--max-lag=m**" in out
+    assert "  Type: time; default 1s" in out
+    assert "  Pause when lag exceeds." in out
+
+
+def test_bullet_and_numbered_items():
+    out = md("=over\n\n=item *\n\nfirst\n\n=item 2.\n\nsecond\n\n=back\n")
+    assert "- first" in out
+    assert "2. second" in out
+
+
+def test_nested_lists_indent():
+    out = md("=over\n\n=item a\n\n=over\n\n=item b\n\ntext b\n\n=back\n\n=back\n")
+    assert "- **a**" in out
+    assert "  - **b**" in out
+    assert "    text b" in out
+
+
+def test_verbatim_becomes_fence_and_merges():
+    out = md("Run:\n\n  pt-kill --busy-time 60\n\n  pt-kill --print\n\nDone.\n")
+    assert "```\npt-kill --busy-time 60\n\npt-kill --print\n```" in out
+    assert out.rstrip().endswith("Done.")
+
+
+def test_verbatim_in_list_is_indented():
+    out = md("=over\n\n=item x\n\n  code here\n\n=back\n")
+    assert "  ```\n  code here\n  ```" in out
+
+
+def test_inline_codes():
+    out = md("Use B<bold> and I<ital> and C<code> in F<file.txt> X<idx>end Z<>.\n")
+    assert out.strip() == "Use **bold** and *ital* and `code` in `file.txt` end ."
+
+
+def test_multi_angle_code():
+    out = md("See C<< $a->b >> and C<<< x >> y >>> ok.\n")
+    assert "`$a->b`" in out and "`x >> y`" in out
+
+
+def test_nested_codes_and_entities():
+    out = md("B<I<both>> E<lt>tag E<gt> E<amp> E<0x41> E<66> E<verbar> E<sol>\n")
+    assert "***both***" in out or "**" in out
+    assert "<tag > & A B | /" in out
+
+
+def test_links():
+    out = md(
+        'L<"--max-lag"> L<"BUGS"> L<text|http://x.org/a> L<http://y.org> '
+        'L<perlfunc/open> L<DSN OPTIONS/"Section">\n'
+    )
+    assert "`--max-lag`" in out
+    assert '"BUGS"' in out
+    assert "[text](http://x.org/a)" in out
+    assert "<http://y.org>" in out
+    assert "perlfunc open" in out
+    assert "DSN OPTIONS Section" in out
+
+
+def test_begin_end_for_skipped():
+    out = md("a\n\n=begin html\n\n<b>x</b>\n\n=end html\n\n=for comment ignore\n\nb\n\n=encoding utf8\n\nc\n")
+    assert "<b>" not in out and "comment" not in out and "utf8" not in out
+    assert "a" in out and "b" in out and "c" in out
+
+
+def test_fence_guard_when_backticks_in_code():
+    out = md("  echo ```\n")
+    assert "~~~~" in out
+
+
+def test_is_pod_script_and_load(tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    tool = bin_dir / "pt-x"
+    tool.write_text("#!/usr/bin/perl\nuse strict;\n\n=pod\n\n=head1 NAME\n\npt-x - does x\n\n=cut\n")
+    plain = bin_dir / "helper"
+    plain.write_text("#!/bin/sh\necho hi\n")
+    assert is_pod_script(tool) and not is_pod_script(plain)
+    assert not is_pod_script(tmp_path / "README.md")
+    text = load_doc_text(tool)
+    assert text.startswith("# pt-x") and "does x" in text and "use strict" not in text
+    assert load_doc_text(tmp_path / "bin" / "helper") == "#!/bin/sh\necho hi\n"
+
+
+def test_ingest_collects_pod_chunks(tmp_path: Path):
+    repo = tmp_path / "r"
+    (repo / "bin").mkdir(parents=True)
+    (repo / "docs").mkdir()
+    (repo / "docs" / "index.rst").write_text("Title\n=====\n\nhello\n")
+    (repo / "bin" / "pt-kill").write_text(
+        "#!/usr/bin/perl\n\n=pod\n\n=head1 NAME\n\npt-kill - Kill queries.\n\n"
+        "=head1 OPTIONS\n\n=over\n\n=item --busy-time=m\n\nKill longer than this.\n\n=back\n\n=cut\n"
+    )
+    (repo / "bin" / "pt-old").symlink_to("pt-kill")
+    (repo / "bin" / "notes.sh").write_text("#!/bin/sh\n")
+    chunks = ingest.collect_chunks("percona/percona-toolkit", repo)
+    urls = {c["page_url"] for c in chunks}
+    assert "https://docs.percona.com/percona-toolkit/pt-kill.html" in urls
+    assert not any("pt-old" in u or "notes" in u for u in urls)
+    kill = [c for c in chunks if c["file_path"] == "bin/pt-kill"]
+    assert any("--busy-time" in c["text"] for c in kill)
+    assert {"bin/pt-kill": 1}.keys() <= set(ingest._scan_file_hashes("percona/percona-toolkit", repo))
+    assert "bin/pt-old" not in ingest._scan_file_hashes("percona/percona-toolkit", repo)
