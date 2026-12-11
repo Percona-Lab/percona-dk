@@ -28,7 +28,7 @@ COMMUNITY_SOURCES: frozenset[str] = frozenset(
 
 Source = Literal["auto", "docs", "community", "all"]
 
-DEFAULT_COMMUNITY_PENALTY = 0.05
+DEFAULT_COMMUNITY_PENALTY = 0.08
 
 # Each query asks for top_k * OVERFETCH_FACTOR chunks (at most OVERFETCH_CAP)
 # so that collapsing several chunks of one page still leaves top_k pages.
@@ -37,13 +37,15 @@ OVERFETCH_CAP = 60
 
 NO_DOCS_NOTE = "No docs are indexed for version {version}; showing community results."
 
-# Hybrid mode (dense + keyword, fused with RRF). Off unless HYBRID is set.
+# Hybrid mode (dense + keyword, fused with RRF). On unless HYBRID is falsy.
 DEFAULT_COMMUNITY_RRF_WEIGHT = 0.7
-_TRUTHY = frozenset({"1", "true", "yes"})
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 
 _penalty_warned = False
 _rrf_weight_warned = False
 _lexical_missing_warned = False
+_hybrid_warned = False
 
 
 def _community_penalty() -> float:
@@ -66,7 +68,21 @@ def _community_penalty() -> float:
 
 
 def _hybrid_enabled() -> bool:
-    return os.getenv("HYBRID", "").strip().lower() in _TRUTHY
+    """HYBRID from the environment. On by default; 0/false/no/off turns it
+    off. Unrecognised values keep the default and log one warning."""
+    global _hybrid_warned
+    raw = os.getenv("HYBRID")
+    if raw is None:
+        return True
+    value = raw.strip().lower()
+    if value in _FALSY:
+        return False
+    if value in _TRUTHY:
+        return True
+    if not _hybrid_warned:
+        log.warning("Invalid HYBRID=%r; keeping the default (on)", raw)
+        _hybrid_warned = True
+    return True
 
 
 def _community_rrf_weight() -> float:
@@ -320,12 +336,12 @@ def search(
     a rank penalty, and the two lists merge by rank_score. Every mode
     collapses to one result per page (best-ranked chunk) after merging.
 
-    Hybrid mode (HYBRID env truthy, `lexical` exists, and the keyword index
-    has hits for the query): each source list is also searched in the
-    keyword index and all lists are fused with RRF (community lists weighted
+    Hybrid mode (on by default; HYBRID=0 turns it off; needs `lexical` and
+    the keyword index to have hits for the query): each source list is also
+    searched in the keyword index and all lists are fused with RRF (community lists weighted
     by COMMUNITY_RRF_WEIGHT in auto). rank_score is then the fused score;
     distance stays the real cosine distance. Without keyword hits the
-    request is vectors only, exactly as with HYBRID off.
+    request is vectors only, exactly as with HYBRID=0.
     """
     # known_versions is rendered by the caller (note for unindexed versions);
     # retrieval itself needs only the filters.

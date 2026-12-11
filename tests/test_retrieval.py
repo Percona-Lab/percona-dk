@@ -130,8 +130,14 @@ def test_auto_with_version_keeps_forum_but_penalised(col):
 
 def test_penalty_env_invalid_falls_back(col, monkeypatch):
     monkeypatch.setenv("COMMUNITY_PENALTY", "abc")
+    assert retrieval._community_penalty() == 0.08
+    monkeypatch.setenv("COMMUNITY_PENALTY", "0.05")
     assert retrieval._community_penalty() == 0.05
-    monkeypatch.setenv("COMMUNITY_PENALTY", "0.08")
+
+
+def test_default_penalty_is_008(monkeypatch):
+    monkeypatch.delenv("COMMUNITY_PENALTY", raising=False)
+    assert retrieval.DEFAULT_COMMUNITY_PENALTY == 0.08
     assert retrieval._community_penalty() == 0.08
 
 
@@ -374,12 +380,27 @@ def test_community_rrf_weight_env(monkeypatch):
 
 
 def test_hybrid_flag_values(monkeypatch):
-    for v, want in (("1", True), ("true", True), ("YES", True),
-                    ("false", False), ("0", False), ("", False)):
+    for v, want in (("1", True), ("true", True), ("YES", True), ("on", True),
+                    ("false", False), ("0", False), ("off", False),
+                    ("No", False), ("OFF", False)):
         monkeypatch.setenv("HYBRID", v)
         assert retrieval._hybrid_enabled() is want
-    monkeypatch.delenv("HYBRID")
-    assert retrieval._hybrid_enabled() is False
+
+
+def test_hybrid_on_by_default(monkeypatch):
+    monkeypatch.delenv("HYBRID", raising=False)
+    assert retrieval._hybrid_enabled() is True
+
+
+def test_hybrid_unrecognised_value_keeps_default_and_warns_once(
+        monkeypatch, caplog):
+    monkeypatch.setattr(retrieval, "_hybrid_warned", False)
+    monkeypatch.setenv("HYBRID", "bogus")
+    with caplog.at_level("WARNING", logger="percona_dk.retrieval"):
+        assert retrieval._hybrid_enabled() is True
+        assert retrieval._hybrid_enabled() is True
+    warnings = [r for r in caplog.records if "HYBRID" in r.getMessage()]
+    assert len(warnings) == 1
 
 
 def _forum_exact_rows():

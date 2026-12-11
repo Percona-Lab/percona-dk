@@ -42,6 +42,12 @@ A result matches when its URL path equals an expected path. Scheme and host are 
 as are `.html` / `.md` / no suffix and `/` versus `/index.html`. A `/latest/` URL never
 matches a versioned expected path.
 
+## Search defaults
+
+The backend defaults come from this golden set: `HYBRID` on, `COMMUNITY_PENALTY=0.08`,
+`COMMUNITY_RRF_WEIGHT=0.7`, `RERANKER=none`. Set `HYBRID=0` for dense-only runs.
+On the 100-question golden set over the full 82k-chunk index, recall@3 went from 0.49 (dense only, penalty 0.05) to 0.62 (hybrid, penalty 0.08) at p95 ~1.6 s. The reranker stays off by default: p95 reached 5.3 s and it lowered recall on top of hybrid. Trade-off: the golden set scores docs pages only, so forum and blog hits are under-valued; community still appears in the top 10 for 75 of 100 questions.
+
 ## Row format
 
 One JSON object per line:
