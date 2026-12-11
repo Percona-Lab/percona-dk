@@ -31,6 +31,11 @@ KNOWN_REPOS: dict[str, list[str]] = {
         "grafana", "victoriametrics", "query analytics", "qan",
         "advisors", "alerting", "percona alerting",
     ],
+    "percona/pmm": [
+        "pmm", "percona monitoring", "monitoring and management",
+        "grafana", "victoriametrics", "query analytics", "qan",
+        "advisors", "alerting", "percona alerting",
+    ],
     "percona/k8sps-docs": [
         "operator for mysql", "k8s mysql", "kubernetes mysql",
         "k8sps", "ps operator", "percona operator mysql",
