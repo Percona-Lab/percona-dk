@@ -22,6 +22,9 @@ import chromadb
 import git
 from dotenv import load_dotenv
 
+from percona_dk import models
+from percona_dk.lexical import LexicalIndex, lexical_path
+
 # Find .env relative to repo root so CLI commands work regardless of cwd.
 _pkg_dir = Path(__file__).resolve().parent.parent.parent
 _env_dir = Path.cwd()  # default; updated if we find an actual .env
@@ -47,8 +50,15 @@ _data_path = Path(_raw_data)
 DATA_DIR = (_env_dir / _data_path).resolve() if not _data_path.is_absolute() else _data_path.resolve()
 REPOS_DIR = DATA_DIR / "repos"
 CHROMA_DIR = DATA_DIR / "chroma"
-COLLECTION_NAME = "percona_docs"
-FILES_MARKER = DATA_DIR / ".last_ingest_files.json"
+
+
+def _files_marker() -> Path:
+    """Change-detection state, one file per collection (the default
+    collection keeps the historical name)."""
+    name = models.collection_name()
+    if name == models.BASE_COLLECTION:
+        return DATA_DIR / ".last_ingest_files.json"
+    return DATA_DIR / f".last_ingest_files-{name}.json"
 
 def _parse_repos(raw: str) -> list[tuple[str, str | None]]:
     """Parse a comma-separated REPOS string into (slug, branch) pairs.
@@ -117,7 +127,7 @@ def clone_or_pull(repo_slug: str, branch: str | None = None) -> Path | None:
         if "repository not found" in stderr or "not found" in stderr:
             print(f"\n  ! Repo not found: {repo_slug}")
             print(f"    The repository https://github.com/{repo_slug} does not exist.")
-            print(f"    Check the repo name in your .env file and remove or correct it.\n")
+            print("    Check the repo name in your .env file and remove or correct it.\n")
         elif "remote branch" in stderr and "not found" in stderr:
             print(f"\n  ! Branch '{branch}' not found in {repo_slug}\n")
         else:
@@ -227,6 +237,162 @@ def _build_page_url(repo_slug: str, file_path: str, version: str | None = None) 
     return f"{base}/{rel}.html"
 
 
+# ---------------------------------------------------------------------------
+# Splitting long sections
+# ---------------------------------------------------------------------------
+
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_RST_UNDERLINE_RE = re.compile(r"^([=\-~])\1{2,}\s*$")
+_SPLIT_SLACK = 3  # room for the "\n" and "\n\n" joins added to a later part
+
+
+def _section_heading(text: str) -> str:
+    """Return the section's heading line(s) to repeat on later parts, or ''."""
+    lines = text.split("\n", 2)
+    if lines[0].startswith("#"):
+        return lines[0].rstrip()
+    if len(lines) > 1 and lines[0].strip() and _RST_UNDERLINE_RE.match(lines[1]):
+        return f"{lines[0].rstrip()}\n{lines[1].rstrip()}"
+    return ""
+
+
+def _line_spans(text: str, start: int = 0, end: int | None = None) -> list[tuple[int, int]]:
+    """(start, end) offsets of each line in text[start:end], newline excluded."""
+    end = len(text) if end is None else end
+    spans, pos = [], start
+    while pos <= end:
+        nl = text.find("\n", pos, end)
+        stop = end if nl == -1 else nl
+        spans.append((pos, stop))
+        pos = stop + 1
+    return spans
+
+
+def _split_blocks(text: str) -> list[tuple[int, int]]:
+    """Offsets of blocks: paragraphs, whole code fences, whole tables."""
+    blocks: list[tuple[int, int]] = []
+    cur: tuple[int, int] | None = None
+    in_fence = False
+    in_table = False
+
+    def flush() -> None:
+        nonlocal cur
+        if cur:
+            blocks.append(cur)
+        cur = None
+
+    def add(span: tuple[int, int]) -> None:
+        nonlocal cur
+        cur = (cur[0] if cur else span[0], span[1])
+
+    for span in _line_spans(text):
+        line = text[span[0]:span[1]]
+        if in_fence:
+            add(span)
+            if _FENCE_RE.match(line):
+                in_fence = False
+                flush()
+            continue
+        if _FENCE_RE.match(line):
+            flush()
+            in_table = False
+            add(span)
+            in_fence = True
+            continue
+        if not line.strip():
+            flush()
+            in_table = False
+            continue
+        is_row = line.lstrip().startswith("|")
+        if is_row != in_table:
+            flush()
+            in_table = is_row
+        add(span)
+    flush()
+    return blocks
+
+
+def _split_oversized(text: str, block: tuple[int, int], limit: int) -> list[tuple[int, int]]:
+    """Split one block longer than `limit` at line boundaries (hard-slicing lines)."""
+    pieces: list[tuple[int, int]] = []
+    cur: tuple[int, int] | None = None
+    for ls, le in _line_spans(text, *block):
+        while le - ls > limit:
+            if cur:
+                pieces.append(cur)
+                cur = None
+            pieces.append((ls, ls + limit))
+            ls += limit
+        if cur and le - cur[0] > limit:
+            pieces.append(cur)
+            cur = (ls, le)
+        else:
+            cur = (cur[0] if cur else ls, le)
+    if cur:
+        pieces.append(cur)
+    return pieces
+
+
+def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS, overlap: int = 200) -> list[str]:
+    """Split a section into parts of at most ~max_chars instead of truncating it.
+
+    Splits at blank lines and never inside a fenced code block or a Markdown
+    table unless that block alone exceeds the limit (then at line boundaries).
+    Every part body is a verbatim slice of `text`, so part 0 is a prefix of it.
+    Each part after the first starts with the section's heading line followed
+    by the last `overlap` characters of the previous part, so parts stay
+    self-describing. A part is at most max_chars + overlap + len(heading).
+    """
+    if len(text) <= max_chars:
+        return [text]
+
+    heading = _section_heading(text)
+    budget = max(max_chars - _SPLIT_SLACK, 1)
+    units: list[tuple[int, int]] = []
+    for block in _split_blocks(text):
+        if block[1] - block[0] > budget:
+            units.extend(_split_oversized(text, block, budget))
+        else:
+            units.append(block)
+
+    bodies: list[str] = []
+    cur_s = cur_e = None
+    for us, ue in units:
+        if cur_s is not None and ue - cur_s > budget:
+            bodies.append(text[0 if not bodies else cur_s:cur_e])
+            cur_s = us
+        elif cur_s is None:
+            cur_s = us
+        cur_e = ue
+    if cur_s is not None:
+        bodies.append(text[0 if not bodies else cur_s:cur_e])
+
+    parts = [bodies[0]]
+    for prev, body in zip(bodies, bodies[1:]):
+        tail = prev[-overlap:] if overlap > 0 else ""
+        prefix = f"{heading}\n" if heading else ""
+        parts.append(f"{prefix}{tail}\n\n{body}" if tail else f"{prefix}{body}")
+    return parts
+
+
+def _make_chunks(
+    text: str, repo_slug: str, file_path: str, version_tag: str,
+    hierarchy: list[str], page_url: str,
+) -> list[dict]:
+    return [
+        {
+            "text": part,
+            "source_repo": repo_slug,
+            "version": version_tag,
+            "file_path": file_path,
+            "heading_hierarchy": list(hierarchy),
+            "page_url": page_url,
+            "part": n,
+        }
+        for n, part in enumerate(split_text(text))
+    ]
+
+
 def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | None = None) -> list[dict]:
     """Split a Markdown file into chunks at h2/h3 boundaries."""
     headings: list[tuple[int, int, str]] = []
@@ -240,16 +406,7 @@ def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | Non
         stripped = text.strip()
         if not stripped:
             return []
-        return [
-            {
-                "text": stripped[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": [],
-                "page_url": page_url,
-            }
-        ]
+        return _make_chunks(stripped, repo_slug, file_path, version_tag, [], page_url)
 
     chunks: list[dict] = []
     hierarchy: list[str] = []
@@ -264,30 +421,13 @@ def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | Non
         while len(hierarchy) < level - 1:
             hierarchy.append("")
         hierarchy = hierarchy[: level - 1] + [title]
-        chunks.append(
-            {
-                "text": section_text[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": list(hierarchy),
-                "page_url": page_url,
-            }
-        )
+        chunks.extend(_make_chunks(
+            section_text, repo_slug, file_path, version_tag, hierarchy, page_url))
 
     pre_heading_text = text[: headings[0][0]].strip()
     if pre_heading_text:
-        chunks.insert(
-            0,
-            {
-                "text": pre_heading_text[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": [],
-                "page_url": page_url,
-            },
-        )
+        chunks[0:0] = _make_chunks(
+            pre_heading_text, repo_slug, file_path, version_tag, [], page_url)
 
     return chunks
 
@@ -309,16 +449,7 @@ def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = N
         stripped = text.strip()
         if not stripped:
             return []
-        return [
-            {
-                "text": stripped[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": [],
-                "page_url": page_url,
-            }
-        ]
+        return _make_chunks(stripped, repo_slug, file_path, version_tag, [], page_url)
 
     chunks: list[dict] = []
     hierarchy: list[str] = []
@@ -333,30 +464,13 @@ def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = N
         while len(hierarchy) < level - 1:
             hierarchy.append("")
         hierarchy = hierarchy[: level - 1] + [title]
-        chunks.append(
-            {
-                "text": section_text[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": list(hierarchy),
-                "page_url": page_url,
-            }
-        )
+        chunks.extend(_make_chunks(
+            section_text, repo_slug, file_path, version_tag, hierarchy, page_url))
 
     pre_heading_text = text[: headings[0][0]].strip()
     if pre_heading_text:
-        chunks.insert(
-            0,
-            {
-                "text": pre_heading_text[:MAX_CHUNK_CHARS],
-                "source_repo": repo_slug,
-                "version": version_tag,
-                "file_path": file_path,
-                "heading_hierarchy": [],
-                "page_url": page_url,
-            },
-        )
+        chunks[0:0] = _make_chunks(
+            pre_heading_text, repo_slug, file_path, version_tag, [], page_url)
 
     return chunks
 
@@ -411,10 +525,113 @@ def _get_collection(create: bool = False) -> chromadb.Collection:
     client = chromadb.PersistentClient(path=str(CHROMA_DIR))
     if create:
         return client.get_or_create_collection(
-            name=COLLECTION_NAME,
+            name=models.collection_name(),
             metadata={"hnsw:space": "cosine"},
+            embedding_function=models.embedding_function(),
         )
-    return client.get_collection(name=COLLECTION_NAME)
+    return client.get_collection(
+        name=models.collection_name(),
+        embedding_function=models.embedding_function(),
+    )
+
+
+# Page size for --rebuild-lexical reads from the collection.
+LEXICAL_PAGE_SIZE = 5000
+
+
+def _lexical_index() -> LexicalIndex:
+    """Keyword index next to the collection (same ids as Chroma)."""
+    return LexicalIndex(lexical_path(CHROMA_DIR, models.collection_name()))
+
+
+# Set when the keyword index could not be built at the start of an ingest:
+# mirror writes are skipped for the rest of that run, so they cannot create
+# a partial lexical.db that servers would trust.
+_lexical_suspended = False
+
+
+def _lexical_write(op: str, fn, *args) -> None:
+    """Mirror a Chroma write into the keyword index. A failure is logged,
+    not raised: vector search keeps working and --rebuild-lexical repairs
+    the index."""
+    if _lexical_suspended:
+        return
+    try:
+        fn(*args)
+    except Exception as e:
+        log.error("Keyword index %s failed (%s); run "
+                  "`python -m percona_dk.ingest --rebuild-lexical`", op, e)
+
+
+def rebuild_lexical(collection: chromadb.Collection) -> int:
+    """Rebuild lexical.db from the collection without re-embedding.
+
+    Builds into a temp file next to the target and swaps it in with
+    os.replace, so servers never read a half-built index. Returns the
+    number of chunks indexed.
+    """
+    target = lexical_path(CHROMA_DIR, models.collection_name())
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    index = LexicalIndex(tmp)
+    total = 0
+    try:
+        while True:
+            page = collection.get(include=["documents", "metadatas"],
+                                  limit=LEXICAL_PAGE_SIZE, offset=total)
+            if not page["ids"]:
+                break
+            index.upsert(page["ids"], page["documents"], page["metadatas"])
+            total += len(page["ids"])
+            log.info("Keyword index: %d chunks", total)
+        if total == 0:
+            index.upsert([], [], [])  # still create an empty table
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return total
+
+
+def _prepare_lexical(collection: chromadb.Collection,
+                     collection_exists: bool) -> None:
+    """Make lexical.db match the collection before this ingest's writes.
+
+    New collection: drop any old lexical.db (its ids are gone) and start an
+    empty one. Existing collection without lexical.db (indexed before the
+    keyword index existed), or whose lexical.db row count differs from the
+    collection's (a failed mirror write, or a stray file such as one a
+    test run left): rebuild it from the collection. If that build
+    fails, no lexical.db is left behind and mirror writes are skipped for
+    this run, so servers stay on vector search instead of a partial index.
+    """
+    global _lexical_suspended
+    _lexical_suspended = False
+    index = _lexical_index()
+    if not collection_exists:
+        index.path.unlink(missing_ok=True)
+        _lexical_write("create", index.upsert, [], [], [])
+        return
+    if index.exists:
+        try:
+            have = index.count()
+        except Exception:  # unreadable file: rebuild it
+            have = -1
+        want = collection.count()
+        if have == want:
+            return
+        log.info("Keyword index has %d rows, collection %d chunks; "
+                 "rebuilding it", have, want)
+    else:
+        log.info("Keyword index missing; building it from the collection")
+    try:
+        rebuild_lexical(collection)
+    except Exception as e:
+        index.path.unlink(missing_ok=True)
+        _lexical_suspended = True
+        log.error("Keyword index build failed (%s); skipping keyword index "
+                  "writes for this ingest. Servers use vector search only "
+                  "until `python -m percona_dk.ingest --rebuild-lexical` "
+                  "succeeds", e)
 
 
 def _delete_chunks_for_files(
@@ -440,6 +657,7 @@ def _delete_chunks_for_files(
             )
             if results["ids"]:
                 collection.delete(ids=results["ids"])
+                _lexical_write("delete", _lexical_index().delete, results["ids"])
                 total_deleted += len(results["ids"])
         except Exception as e:
             log.warning("Could not delete chunks for %s@%s:%s: %s", repo_slug, version_tag, file_path, e)
@@ -462,6 +680,7 @@ def _delete_all_repo_chunks(
         )
         if results["ids"]:
             collection.delete(ids=results["ids"])
+            _lexical_write("delete", _lexical_index().delete, results["ids"])
             return len(results["ids"])
     except Exception as e:
         log.warning("Could not delete chunks for %s@%s: %s", repo_slug, version_tag, e)
@@ -483,6 +702,9 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
             id_key = f"{chunk['source_repo']}:{version_tag}:{chunk['file_path']}:{chunk['text'][:500]}"
         else:
             id_key = f"{chunk['source_repo']}:{chunk['file_path']}:{chunk['text'][:500]}"
+        part = int(chunk.get("part", 0) or 0)
+        if part:
+            id_key = f"{id_key}#p{part}"
         chunk_id = hashlib.sha256(id_key.encode()).hexdigest()
         if chunk_id in seen_ids:
             continue
@@ -496,6 +718,7 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
                 "file_path": chunk["file_path"],
                 "heading_hierarchy": " > ".join(chunk["heading_hierarchy"]),
                 "page_url": chunk["page_url"],
+                "part": part,
             }
         )
 
@@ -518,6 +741,8 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
             documents=documents[i:end],
             metadatas=metadatas[i:end],
         )
+        _lexical_write("upsert", _lexical_index().upsert, ids[i:end],
+                       documents[i:end], metadatas[i:end])
 
     if _INTERACTIVE and total > 0:
         print("\033[2A\033[2K", end="", flush=True)
@@ -549,9 +774,10 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
     # or "slug@branch" (multi-version) so different branches have isolated
     # change-detection state.
     stored_hashes: dict[str, dict[str, str]] = {}
-    if FILES_MARKER.exists():
+    files_marker = _files_marker()
+    if files_marker.exists():
         try:
-            stored_hashes = json.loads(FILES_MARKER.read_text())
+            stored_hashes = json.loads(files_marker.read_text())
         except Exception:
             pass
 
@@ -562,6 +788,8 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
     except Exception:
         collection = _get_collection(create=True)
         collection_exists = False
+
+    _prepare_lexical(collection, collection_exists)
 
     new_hashes: dict[str, dict[str, str]] = {}
     total_added = 0
@@ -639,8 +867,8 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
 
     # Persist updated file hashes (merge: keep repos not in this run unchanged)
     merged_hashes = {**stored_hashes, **new_hashes}
-    FILES_MARKER.parent.mkdir(parents=True, exist_ok=True)
-    FILES_MARKER.write_text(json.dumps(merged_hashes))
+    files_marker.parent.mkdir(parents=True, exist_ok=True)
+    files_marker.write_text(json.dumps(merged_hashes))
 
     # Community content (blog + forum) — shares the same collection.
     community_stats = {}
@@ -672,6 +900,30 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
 
 def main():
     """CLI entrypoint for percona-dk-ingest."""
+    import argparse
+    import time
+
+    parser = argparse.ArgumentParser(prog="percona-dk-ingest")
+    parser.add_argument(
+        "--rebuild-lexical", action="store_true",
+        help="Rebuild the keyword index (lexical.db) from the existing "
+             "collection without re-embedding, then exit.")
+    args, _unknown = parser.parse_known_args()
+    if args.rebuild_lexical:
+        start = time.monotonic()
+        try:
+            collection = _get_collection(create=False)
+        except Exception as e:
+            print(f"error: no collection {models.collection_name()!r} in {CHROMA_DIR} "
+                  f"({e}); run `python -m percona_dk.ingest` first",
+                  file=sys.stderr)
+            sys.exit(1)
+        n = rebuild_lexical(collection)
+        size = lexical_path(CHROMA_DIR, models.collection_name()).stat().st_size
+        print(f"Keyword index rebuilt: {n} chunks, {size / 1e6:.1f} MB, "
+              f"{time.monotonic() - start:.1f}s")
+        return
+
     from percona_dk.version_check import print_version_notice
     print_version_notice()
     result = ingest()

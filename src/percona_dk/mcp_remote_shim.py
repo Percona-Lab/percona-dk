@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import Literal
 
 import requests
 from fastmcp import FastMCP
@@ -188,7 +189,12 @@ mcp = FastMCP(
 
 
 @mcp.tool()
-def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) -> str:
+def search_percona_docs(
+    query: str,
+    top_k: int = 5,
+    version: str | None = None,
+    source: Literal["auto", "docs", "community", "all"] = "auto",
+) -> str:
     """Semantic search across Percona docs, blog, and forum threads.
 
     This tool searches a single combined corpus that includes:
@@ -230,15 +236,27 @@ def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) 
 
                  NOT indexed: PXB 2.4 (EOL), PS 5.7 (EOL), MongoDB 5.0.
 
-                 When provided, only chunks tagged with that version -
-                 plus version-agnostic content (community blog/forum,
-                 single-branch repos) - are returned. If a query
+                 When provided, source="docs" returns only that
+                 version's docs plus unversioned docs (single-branch
+                 repos). With the default source="auto", community
+                 posts are also included but ranked below docs; with
+                 source="all", every chunk of that version or
+                 unversioned is returned as before. If a query
                  mentions a specific version (e.g. "PXB 8.0.35 release
                  notes"), pass version="8.0" so retrieval is scoped to
                  the right release branch.
+        source: Which content to search. One of:
+                 - "auto" (default): official docs first, with forum and
+                   blog posts mixed in but ranked slightly lower.
+                 - "docs": official Percona documentation only.
+                 - "community": forum threads and community blog only
+                   (the version argument is ignored).
+                 - "all": docs and community with no ranking preference.
+                 The version filter applies to docs; community content
+                 is not versioned.
     """
     top_k = max(1, min(int(top_k), 20))
-    payload: dict = {"query": query, "top_k": top_k}
+    payload: dict = {"query": query, "top_k": top_k, "source": source}
     if version:
         payload["version"] = version
     data, error = _call_backend("POST", "/search", json=payload)

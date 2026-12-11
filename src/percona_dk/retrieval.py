@@ -1,0 +1,360 @@
+"""Source policy for search: official docs rank above community content, and
+a version filter applies to docs only.
+
+`search` is the single entry point used by the MCP tool, `POST /search`,
+`GET /search`. `to_chroma_shape` converts its result back to the dict layout
+that `format_search_markdown` and the REST response builder consume.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Literal
+
+from percona_dk import models
+from percona_dk.lexical import LexicalIndex, LexicalSource, fts_query, rrf_scores
+
+log = logging.getLogger(__name__)
+
+# source_repo values of community content (see community.py BLOG_SOURCE /
+# FORUM_SOURCE). Kept here so the servers need not import the ingest code.
+COMMUNITY_SOURCES: frozenset[str] = frozenset(
+    {"percona-forums", "percona-community-blog"}
+)
+
+Source = Literal["auto", "docs", "community", "all"]
+
+DEFAULT_COMMUNITY_PENALTY = 0.05
+
+# Each query asks for top_k * OVERFETCH_FACTOR chunks (at most OVERFETCH_CAP)
+# so that collapsing several chunks of one page still leaves top_k pages.
+OVERFETCH_FACTOR = 3
+OVERFETCH_CAP = 60
+
+NO_DOCS_NOTE = "No docs are indexed for version {version}; showing community results."
+
+# Hybrid mode (dense + keyword, fused with RRF). Off unless HYBRID is set.
+DEFAULT_COMMUNITY_RRF_WEIGHT = 0.7
+_TRUTHY = frozenset({"1", "true", "yes"})
+
+_penalty_warned = False
+_rrf_weight_warned = False
+_lexical_missing_warned = False
+
+
+def _community_penalty() -> float:
+    """COMMUNITY_PENALTY from the environment; invalid values fall back to
+    the default with a warning logged once."""
+    global _penalty_warned
+    raw = os.getenv("COMMUNITY_PENALTY")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_COMMUNITY_PENALTY
+    try:
+        return float(raw)
+    except ValueError:
+        if not _penalty_warned:
+            log.warning(
+                "Invalid COMMUNITY_PENALTY=%r; using %s",
+                raw, DEFAULT_COMMUNITY_PENALTY,
+            )
+            _penalty_warned = True
+        return DEFAULT_COMMUNITY_PENALTY
+
+
+def _hybrid_enabled() -> bool:
+    return os.getenv("HYBRID", "").strip().lower() in _TRUTHY
+
+
+def _community_rrf_weight() -> float:
+    """COMMUNITY_RRF_WEIGHT from the environment: the factor on community
+    lists' RRF contributions in auto mode. Invalid, non-finite or negative
+    values fall back to the default with a warning logged once."""
+    global _rrf_weight_warned
+    raw = os.getenv("COMMUNITY_RRF_WEIGHT")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_COMMUNITY_RRF_WEIGHT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and value >= 0:
+        return value
+    if not _rrf_weight_warned:
+        log.warning("Invalid COMMUNITY_RRF_WEIGHT=%r; using %s",
+                    raw, DEFAULT_COMMUNITY_RRF_WEIGHT)
+        _rrf_weight_warned = True
+    return DEFAULT_COMMUNITY_RRF_WEIGHT
+
+
+def docs_where(version: str | None) -> dict:
+    """Filter for official docs: not community, and (when `version`) tagged
+    with that version or version-agnostic (empty version)."""
+    not_community = {"source_repo": {"$nin": sorted(COMMUNITY_SOURCES)}}
+    if not version:
+        return not_community
+    return {"$and": [
+        not_community,
+        {"$or": [
+            {"version": {"$eq": version}},
+            {"version": {"$eq": ""}},
+        ]},
+    ]}
+
+
+def community_where() -> dict:
+    return {"source_repo": {"$in": sorted(COMMUNITY_SOURCES)}}
+
+
+@dataclass
+class Candidate:
+    id: str
+    text: str
+    meta: dict = field(default_factory=dict)
+    distance: float = 0.0
+    rank_score: float = 0.0
+
+
+def _query_kwargs(query: str, embedding: list[float] | None) -> dict:
+    if embedding is None:
+        return {"query_texts": [query]}
+    return {"query_embeddings": [embedding]}
+
+
+def _embed_query(collection, query: str) -> list[float] | None:
+    """Embed the query once for a hybrid request (dense legs plus the
+    id-filtered query). Uses the collection's own query embedding, as
+    `query(query_texts=...)` does; None (each query embeds the text itself)
+    if this chromadb has no such method or embedding fails."""
+    embed = getattr(collection, "_embed", None)
+    if embed is None:
+        return None
+    try:
+        return [float(x) for x in embed(input=[query], is_query=True)[0]]
+    except Exception as e:
+        log.warning("Could not embed query once (%s); embedding per query", e)
+        return None
+
+
+def _query(collection, query: str, n: int, where: dict | None,
+           penalty: float = 0.0,
+           embedding: list[float] | None = None) -> list[Candidate]:
+    res = collection.query(**_query_kwargs(query, embedding), n_results=n,
+                           where=where)
+    if not res.get("ids") or not res["ids"][0]:
+        return []
+    return [
+        Candidate(
+            id=i, text=doc, meta=meta, distance=dist,
+            rank_score=1.0 - dist / 2.0 - penalty,
+        )
+        for i, doc, meta, dist in zip(
+            res["ids"][0], res["documents"][0],
+            res["metadatas"][0], res["distances"][0],
+        )
+    ]
+
+
+# Forum page_url is <base>/t/<slug>/<topic>/<post> (community.py); every
+# post of a thread is one page for collapsing.
+_FORUM_SOURCE = "percona-forums"
+
+
+def _page_key(c: Candidate) -> str:
+    url = c.meta.get("page_url")
+    if not url:
+        return f"\0id:{c.id}"
+    if c.meta.get("source_repo") == _FORUM_SOURCE:
+        topic_url, _, post = url.rpartition("/")
+        if post.isdigit() and topic_url.rpartition("/")[2].isdigit():
+            return topic_url
+    return url
+
+
+def collapse_by_page(cands: list[Candidate], top_k: int) -> list[Candidate]:
+    """Keep the first (best) candidate per page, preserving order, and
+    return at most top_k. A page is a page_url, except that all posts of one
+    forum thread are one page (the best post's chunk and URL are kept).
+    Candidates without a page_url are never merged: each counts as its own
+    page."""
+    seen: set[str] = set()
+    out: list[Candidate] = []
+    for c in cands:
+        key = _page_key(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+        if len(out) >= top_k:
+            break
+    return out
+
+
+@dataclass(frozen=True)
+class _Leg:
+    """One source list of a request: the Chroma filter and the matching
+    keyword-index filter, plus its rank penalty and RRF weight."""
+    where: dict | None
+    lex_sources: LexicalSource
+    lex_version: str | None
+    penalty: float = 0.0
+    weight: float = 1.0
+
+
+def _legs(source: Source, version: str | None) -> list[_Leg]:
+    if source == "docs":
+        return [_Leg(docs_where(version), "docs", version)]
+    if source == "community":
+        return [_Leg(community_where(), "community", None)]
+    if source == "all":
+        from percona_dk.shared import version_where
+        return [_Leg(version_where(version), "all", version)]
+    if source == "auto":
+        return [
+            _Leg(docs_where(version), "docs", version),
+            _Leg(community_where(), "community", None,
+                 penalty=_community_penalty(),
+                 weight=_community_rrf_weight()),
+        ]
+    raise ValueError(f"unknown source {source!r}")
+
+
+def _lexical_usable(lexical: LexicalIndex | None) -> bool:
+    global _lexical_missing_warned
+    if lexical is None or not _hybrid_enabled():
+        return False
+    if lexical.exists:
+        return True
+    if not _lexical_missing_warned:
+        log.warning("Keyword index %s not found; using vector search only. "
+                    "Build it with: python -m percona_dk.ingest "
+                    "--rebuild-lexical", lexical.path)
+        _lexical_missing_warned = True
+    return False
+
+
+def _fetch_by_ids(collection, query: str, ids: list[str],
+                  embedding: list[float] | None) -> list[Candidate]:
+    """Candidates with real cosine distances for ids only the keyword index
+    returned. Ids the collection does not hold are dropped."""
+    if not ids:
+        return []
+    try:
+        present = collection.get(ids=ids, include=[])["ids"]
+        if not present:
+            return []
+        res = collection.query(**_query_kwargs(query, embedding), ids=present,
+                               n_results=len(present))
+    except Exception as e:  # index changed under us: skip these ids
+        log.warning("Could not fetch keyword-only hits: %s", e)
+        return []
+    return [
+        Candidate(id=i, text=doc, meta=meta, distance=dist)
+        for i, doc, meta, dist in zip(
+            res["ids"][0], res["documents"][0],
+            res["metadatas"][0], res["distances"][0],
+        )
+    ]
+
+
+def _keyword_lists(query: str, n: int, legs: list[_Leg],
+                   lexical: LexicalIndex) -> list[list[str]] | None:
+    """Keyword-index id list per leg, or None when the request should be
+    vectors only: no keyword tokens, no keyword hits, or an index error."""
+    if fts_query(query) is None:
+        return None
+    try:
+        lists = [[i for i, _ in lexical.search(query, n, leg.lex_sources,
+                                               leg.lex_version)]
+                 for leg in legs]
+    except sqlite3.Error as e:
+        log.warning("Keyword search failed (%s); using vector search only", e)
+        return None
+    if not any(lists):
+        return None
+    return lists
+
+
+def _hybrid(collection, query: str, n: int, legs: list[_Leg],
+            lex: list[list[str]]) -> list[Candidate]:
+    """Fuse dense and keyword lists of every leg with RRF. The query is
+    embedded once for all Chroma queries of the request."""
+    embedding = _embed_query(collection, query)
+    dense = [_query(collection, query, n, leg.where, embedding=embedding)
+             for leg in legs]
+    by_id = {c.id: c for cands in dense for c in cands}
+    scores = rrf_scores(
+        [[c.id for c in cands] for cands in dense] + lex,
+        weights=[leg.weight for leg in legs] * 2,
+    )
+    missing = [i for i in scores if i not in by_id]
+    by_id.update({c.id: c for c in
+                  _fetch_by_ids(collection, query, missing, embedding)})
+    fused = [
+        Candidate(id=i, text=by_id[i].text, meta=by_id[i].meta,
+                  distance=by_id[i].distance, rank_score=score)
+        for i, score in scores.items() if i in by_id
+    ]
+    fused.sort(key=lambda c: c.rank_score, reverse=True)
+    return fused
+
+
+def search(
+    collection,
+    query: str,
+    top_k: int,
+    version: str | None,
+    source: Source,
+    known_versions: set[str],
+    *,
+    lexical: LexicalIndex | None = None,
+) -> list[Candidate]:
+    """Search under the source policy; candidates come back in final order.
+
+    docs: official docs only (version filter applies). community: forum and
+    blog only (version ignored). all: no source policy, version filter as
+    before. auto: docs and community are queried separately, community gets
+    a rank penalty, and the two lists merge by rank_score. Every mode
+    collapses to one result per page (best-ranked chunk) after merging.
+
+    Hybrid mode (HYBRID env truthy, `lexical` exists, and the keyword index
+    has hits for the query): each source list is also searched in the
+    keyword index and all lists are fused with RRF (community lists weighted
+    by COMMUNITY_RRF_WEIGHT in auto). rank_score is then the fused score;
+    distance stays the real cosine distance. Without keyword hits the
+    request is vectors only, exactly as with HYBRID off.
+    """
+    # known_versions is rendered by the caller (note for unindexed versions);
+    # retrieval itself needs only the filters.
+    n = min(top_k * OVERFETCH_FACTOR, OVERFETCH_CAP)
+    legs = _legs(source, version)
+    lex = (_keyword_lists(query, n, legs, lexical)
+           if _lexical_usable(lexical) else None)
+    if lex is not None:
+        found = _hybrid(collection, query, n, legs, lex)
+    else:
+        dense = [_query(collection, query, n, leg.where, leg.penalty)
+                 for leg in legs]
+        found = [c for cands in dense for c in cands]
+        if len(dense) > 1:
+            found.sort(key=lambda c: c.rank_score, reverse=True)
+    return _finish(found, query, top_k)
+
+
+def _finish(found: list[Candidate], query: str,
+            top_k: int) -> list[Candidate]:
+    """Optional rerank (RERANKER), then one result per page."""
+    return collapse_by_page(models.rerank(query, found, top_k), top_k)
+
+
+def to_chroma_shape(cands: list[Candidate]) -> dict:
+    """Chroma's query-result layout (one query) for the formatters."""
+    return {
+        "ids": [[c.id for c in cands]],
+        "documents": [[c.text for c in cands]],
+        "metadatas": [[c.meta for c in cands]],
+        "distances": [[c.distance for c in cands]],
+    }
