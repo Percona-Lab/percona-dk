@@ -7,7 +7,7 @@ builder must also:
   - strip the repo's doc-source prefix (docs/, source/, or pg_tde's
     documentation/docs/), or the prefix leaks into the URL;
   - apply the right version segment per product (PMM /3/, multi-version DB
-    repos by branch, PG operator /latest/, others unversioned);
+    repos by branch, operators /latest/, others unversioned);
   - collapse index pages to the section/site root.
 
 All expected URLs below were checked against live docs.percona.com pages.
@@ -38,12 +38,15 @@ from percona_dk.ingest import _build_page_url
          "https://docs.percona.com/percona-monitoring-and-management/3/setting-up/client/mongodb.html"),
         ("percona/pmm", "documentation/docs/install-pmm/index.md", None,
          "https://docs.percona.com/percona-monitoring-and-management/3/install-pmm.html"),
-        # Operators: Mongo / PS / PXC are unversioned...
+        # Operators: every site is versioned and served under /latest/
+        # (the old /percona-operator-for-mysql/ps|pxc/ and unversioned
+        # MongoDB paths only redirect there).
         ("percona/k8spsmdb-docs", "docs/backups.md", None,
-         "https://docs.percona.com/percona-operator-for-mongodb/backups.html"),
+         "https://docs.percona.com/percona-operator-for-mongodb/latest/backups.html"),
         ("percona/k8sps-docs", "docs/operator.md", None,
-         "https://docs.percona.com/percona-operator-for-mysql/ps/operator.html"),
-        # ...but the PG operator requires a version segment (/latest/).
+         "https://docs.percona.com/percona-operator-for-mysql/latest/operator.html"),
+        ("percona/k8spxc-docs", "docs/backups-ondemand.md", None,
+         "https://docs.percona.com/percona-operator-for-xtradb-cluster/latest/backups-ondemand.html"),
         ("percona/k8spg-docs", "docs/update-db-major.md", None,
          "https://docs.percona.com/percona-operator-for-postgresql/latest/update-db-major.html"),
         # Unversioned standalone products (use_directory_urls:false / Sphinx).

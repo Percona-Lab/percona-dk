@@ -62,7 +62,8 @@ def _files_marker() -> Path:
 
 # Version of the chunk text layout, stored in the files marker. When it
 # differs from the stored one, every indexed file counts as changed so the
-# next ingest re-chunks it. 2: context line (site > heading path).
+# next ingest re-chunks it. 2: context line (site > heading path) and
+# canonical operator URLs.
 CHUNK_FORMAT = 2
 CHUNK_FORMAT_KEY = "__chunk_format__"
 
@@ -197,10 +198,12 @@ _REPO_URL_MAP: dict[str, tuple[str, str | None]] = {
     "percona/pmm-doc":              ("percona-monitoring-and-management", "3"),
     # PMM 3 docs live in the product repo (pmm-doc is archived at PMM 2).
     "percona/pmm":                  ("percona-monitoring-and-management", "3"),
-    "percona/k8sps-docs":           ("percona-operator-for-mysql/ps", ""),
-    "percona/k8spxc-docs":          ("percona-operator-for-mysql/pxc", ""),
-    "percona/k8spsmdb-docs":        ("percona-operator-for-mongodb", ""),
-    "percona/k8spg-docs":           ("percona-operator-for-postgresql", None),  # versioned site: "" 404s, None -> /latest/ resolves
+    # Operator sites are versioned; /latest/ is canonical (the older
+    # /percona-operator-for-mysql/ps|pxc/ paths only redirect there).
+    "percona/k8sps-docs":           ("percona-operator-for-mysql", None),
+    "percona/k8spxc-docs":          ("percona-operator-for-xtradb-cluster", None),
+    "percona/k8spsmdb-docs":        ("percona-operator-for-mongodb", None),
+    "percona/k8spg-docs":           ("percona-operator-for-postgresql", None),
     "percona/percona-toolkit":      ("percona-toolkit", ""),
     "percona/pg_tde":               ("pg-tde", ""),
     "percona/pgsm-docs":            ("pg-stat-monitor", ""),
