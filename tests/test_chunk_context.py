@@ -118,10 +118,45 @@ def test_ids_hash_the_body_not_the_context_line():
 
     chunk = ingest.chunk_markdown(MD, "percona/x", "a.md", "8.4", site="Op")[-1]
     ingest._upsert_chunks(Coll(), [chunk])
-    key = f"percona/x:8.4:a.md:{'## Before you begin' + chr(10) * 2 + 'Export.'}"
+    body = "## Before you begin" + chr(10) * 2 + "Export."
+    key = f"percona/x:8.4:a.md:{body}#c{chunk['context']}"
     assert captured["ids"] == [hashlib.sha256(key.encode()).hexdigest()]
     assert captured["docs"][0].startswith("Op > ")
     assert captured["metas"][0]["context"] == chunk["context"]
+
+
+def test_identical_sections_under_different_parents_keep_distinct_ids():
+    captured = {}
+
+    class Coll:
+        def upsert(self, ids, documents, metadatas):
+            captured.setdefault("ids", []).extend(ids)
+
+    md = (
+        "# Guide\n\n## Install\n\nInstall it.\n\n### Before you begin\n\nCheck the cluster.\n\n"
+        "## Upgrade\n\nUpgrade it.\n\n### Before you begin\n\nCheck the cluster.\n"
+    )
+    chunks = ingest.chunk_markdown(md, "percona/x", "a.md", "8.4", site="Op")
+    before = [c for c in chunks if c["heading_hierarchy"][-1] == "Before you begin"]
+    assert len(before) == 2
+    ingest._upsert_chunks(Coll(), chunks)
+    assert len(captured["ids"]) == len(chunks)
+    assert len(set(captured["ids"])) == len(chunks)
+
+
+def test_community_chunk_ids_ignore_missing_context():
+    import hashlib
+    captured = {}
+
+    class Coll:
+        def upsert(self, ids, documents, metadatas):
+            captured.update(ids=ids)
+
+    chunk = {"text": "Forum answer.", "source_repo": "percona-forums", "file_path": "t/1",
+             "heading_hierarchy": ["Topic"], "page_url": "https://forums.percona.com/t/1"}
+    ingest._upsert_chunks(Coll(), [chunk])
+    key = "percona-forums:t/1:Forum answer."
+    assert captured["ids"] == [hashlib.sha256(key.encode()).hexdigest()]
 
 
 def test_search_output_shows_the_breadcrumb_once():

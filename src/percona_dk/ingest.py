@@ -66,7 +66,8 @@ def _files_marker() -> Path:
 # next ingest re-chunks and re-embeds it (once). 2: context line (site >
 # heading path) and canonical operator URLs. 3: the context line counts
 # against the chunk size, ids hash the body only, `context` metadata.
-CHUNK_FORMAT = 3
+# 4: ids also include the heading path.
+CHUNK_FORMAT = 4
 CHUNK_FORMAT_KEY = "__chunk_format__"
 
 
@@ -785,6 +786,12 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
             id_key = f"{chunk['source_repo']}:{version_tag}:{chunk['file_path']}:{body[:500]}"
         else:
             id_key = f"{chunk['source_repo']}:{chunk['file_path']}:{body[:500]}"
+        # The heading path keeps identical sections under different parents
+        # in one file (e.g. two "Before you begin") apart. Chunks without a
+        # context line (community content) keep their existing ids.
+        context = chunk.get("context", "") or ""
+        if context:
+            id_key = f"{id_key}#c{context}"
         part = int(chunk.get("part", 0) or 0)
         if part:
             id_key = f"{id_key}#p{part}"
