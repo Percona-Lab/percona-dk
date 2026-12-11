@@ -503,15 +503,28 @@ def search(
 
 def _finish(found: list[Candidate], query: str,
             top_k: int) -> list[Candidate]:
-    """Optional rerank (RERANKER), then one result per page."""
+    """Optional rerank (RERANKER), then one result per page. The rerank
+    runs after adjust_release_notes and may reorder its result: the
+    adjustment then only decides which candidates reach the reranker."""
     return collapse_by_page(models.rerank(query, found, top_k), top_k)
 
 
+def chunk_body(text: str, context: str) -> str:
+    """A chunk's text without its leading context line (ingest prefixes
+    docs chunks with "site > heading path" and a blank line, and stores
+    that line in the `context` metadata)."""
+    lead = f"{context}\n\n"
+    return text[len(lead):] if context and text.startswith(lead) else text
+
+
 def to_chroma_shape(cands: list[Candidate]) -> dict:
-    """Chroma's query-result layout (one query) for the formatters."""
+    """Chroma's query-result layout (one query) for the formatters. The
+    context line is dropped from the text: it is for embedding and keyword
+    search, and the formatters show the heading path already."""
     return {
         "ids": [[c.id for c in cands]],
-        "documents": [[c.text for c in cands]],
+        "documents": [[chunk_body(c.text, c.meta.get("context") or "")
+                       for c in cands]],
         "metadatas": [[c.meta for c in cands]],
         "distances": [[c.distance for c in cands]],
     }

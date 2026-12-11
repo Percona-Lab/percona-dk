@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 
 from percona_dk import models
 from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk.retrieval import chunk_body
 
 # Find .env relative to repo root so CLI commands work regardless of cwd.
 _pkg_dir = Path(__file__).resolve().parent.parent.parent
@@ -62,9 +63,10 @@ def _files_marker() -> Path:
 
 # Version of the chunk text layout, stored in the files marker. When it
 # differs from the stored one, every indexed file counts as changed so the
-# next ingest re-chunks it. 2: context line (site > heading path) and
-# canonical operator URLs.
-CHUNK_FORMAT = 2
+# next ingest re-chunks and re-embeds it (once). 2: context line (site >
+# heading path) and canonical operator URLs. 3: the context line counts
+# against the chunk size, ids hash the body only, `context` metadata.
+CHUNK_FORMAT = 3
 CHUNK_FORMAT_KEY = "__chunk_format__"
 
 
@@ -403,13 +405,28 @@ def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS, overlap: int = 200) 
     return parts
 
 
+def context_line(site: str, hierarchy: list[str]) -> str:
+    """ "site > h1 > h2": the page title and product a section belongs to,
+    so that a section such as "Before you begin" says what it is about in
+    the embedding and the keyword index. "" when there is nothing to add."""
+    return " > ".join(p for p in [site, *hierarchy] if p)
+
+
 def _make_chunks(
     text: str, repo_slug: str, file_path: str, version_tag: str,
-    hierarchy: list[str], page_url: str,
+    hierarchy: list[str], page_url: str, site: str | None = None,
 ) -> list[dict]:
+    """Chunks of one section. With `site` (not None) every chunk's text
+    starts with its context line and a blank line; the section body is
+    split with that much less room, so chunks stay within the usual size
+    and part 0's body is still a verbatim prefix of the section."""
+    context = context_line(site, hierarchy) if site is not None else ""
+    room = MAX_CHUNK_CHARS - (len(context) + 2 if context else 0)
+    lead = f"{context}\n\n" if context else ""
     return [
         {
-            "text": part,
+            "text": f"{lead}{part}",
+            "context": context,
             "source_repo": repo_slug,
             "version": version_tag,
             "file_path": file_path,
@@ -417,11 +434,12 @@ def _make_chunks(
             "page_url": page_url,
             "part": n,
         }
-        for n, part in enumerate(split_text(text))
+        for n, part in enumerate(split_text(text, max(room, MAX_CHUNK_CHARS // 2)))
     ]
 
 
-def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | None = None) -> list[dict]:
+def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | None = None,
+                   site: str | None = None) -> list[dict]:
     """Split a Markdown file into chunks at h2/h3 boundaries."""
     headings: list[tuple[int, int, str]] = []
     for m in _HEADING_RE.finditer(text):
@@ -434,7 +452,7 @@ def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | Non
         stripped = text.strip()
         if not stripped:
             return []
-        return _make_chunks(stripped, repo_slug, file_path, version_tag, [], page_url)
+        return _make_chunks(stripped, repo_slug, file_path, version_tag, [], page_url, site)
 
     chunks: list[dict] = []
     hierarchy: list[str] = []
@@ -450,17 +468,18 @@ def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | Non
             hierarchy.append("")
         hierarchy = hierarchy[: level - 1] + [title]
         chunks.extend(_make_chunks(
-            section_text, repo_slug, file_path, version_tag, hierarchy, page_url))
+            section_text, repo_slug, file_path, version_tag, hierarchy, page_url, site))
 
     pre_heading_text = text[: headings[0][0]].strip()
     if pre_heading_text:
         chunks[0:0] = _make_chunks(
-            pre_heading_text, repo_slug, file_path, version_tag, [], page_url)
+            pre_heading_text, repo_slug, file_path, version_tag, [], page_url, site)
 
     return chunks
 
 
-def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = None) -> list[dict]:
+def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = None,
+              site: str | None = None) -> list[dict]:
     """Split a reStructuredText file into chunks at heading boundaries."""
     headings: list[tuple[int, int, str]] = []
     for m in _RST_HEADING_RE.finditer(text):
@@ -477,7 +496,7 @@ def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = N
         stripped = text.strip()
         if not stripped:
             return []
-        return _make_chunks(stripped, repo_slug, file_path, version_tag, [], page_url)
+        return _make_chunks(stripped, repo_slug, file_path, version_tag, [], page_url, site)
 
     chunks: list[dict] = []
     hierarchy: list[str] = []
@@ -493,12 +512,12 @@ def chunk_rst(text: str, repo_slug: str, file_path: str, version: str | None = N
             hierarchy.append("")
         hierarchy = hierarchy[: level - 1] + [title]
         chunks.extend(_make_chunks(
-            section_text, repo_slug, file_path, version_tag, hierarchy, page_url))
+            section_text, repo_slug, file_path, version_tag, hierarchy, page_url, site))
 
     pre_heading_text = text[: headings[0][0]].strip()
     if pre_heading_text:
         chunks[0:0] = _make_chunks(
-            pre_heading_text, repo_slug, file_path, version_tag, [], page_url)
+            pre_heading_text, repo_slug, file_path, version_tag, [], page_url, site)
 
     return chunks
 
@@ -523,10 +542,10 @@ def _find_doc_files(repo_path: Path, doc_root: str = "") -> list[Path]:
     return sorted(set(files))
 
 
-# mkdocs configs that may hold the site name, most specific first
-# (mkdocs.yml often only INHERITs mkdocs-base.yml).
-_MKDOCS_CONFIGS = ("mkdocs-base.yml", "mkdocs.yml",
-                   "documentation/mkdocs-base.yml", "documentation/mkdocs.yml")
+# mkdocs configs that may hold the site name. mkdocs.yml first: when it
+# INHERITs mkdocs-base.yml and sets site_name, its value wins.
+_MKDOCS_CONFIGS = ("mkdocs.yml", "mkdocs-base.yml",
+                   "documentation/mkdocs.yml", "documentation/mkdocs-base.yml")
 _SITE_NAME_RE = re.compile(r"^site_name:[ \t]*(.*?)[ \t]*$", re.M)
 
 
@@ -544,26 +563,12 @@ def _site_name(repo_path: Path) -> str:
     return ""
 
 
-def with_context(chunks: list[dict], site: str) -> list[dict]:
-    """New chunks whose text starts with a context line, "site > heading
-    path", so a section such as "Before you begin" carries its page title
-    and product into the embedding and the keyword index."""
-    out = []
-    for chunk in chunks:
-        parts = [p for p in [site, *chunk["heading_hierarchy"]] if p]
-        if not parts:
-            out.append(dict(chunk))
-            continue
-        out.append({**chunk, "text": f"{' > '.join(parts)}\n\n{chunk['text']}"})
-    return out
-
-
 def _chunk_file(repo_slug: str, repo_path: Path, rel_path: str,
                 version: str | None, site: str) -> list[dict]:
     path = repo_path / rel_path
     text = path.read_text(encoding="utf-8", errors="replace")
     chunker = chunk_rst if path.suffix == ".rst" else chunk_markdown
-    return with_context(chunker(text, repo_slug, rel_path, version), site)
+    return chunker(text, repo_slug, rel_path, version, site=site)
 
 
 def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) -> list[dict]:
@@ -773,10 +778,13 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
         # content (community blog/forum, single-branch repos) keeps stable ids
         # across the multi-version migration. Multi-version repos still get
         # disambiguated because their chunks always carry a version_tag.
+        # Ids hash the section body, not the context line, so the line does
+        # not eat into the 500 characters that tell sections apart.
+        body = chunk_body(chunk["text"], chunk.get("context", ""))
         if version_tag:
-            id_key = f"{chunk['source_repo']}:{version_tag}:{chunk['file_path']}:{chunk['text'][:500]}"
+            id_key = f"{chunk['source_repo']}:{version_tag}:{chunk['file_path']}:{body[:500]}"
         else:
-            id_key = f"{chunk['source_repo']}:{chunk['file_path']}:{chunk['text'][:500]}"
+            id_key = f"{chunk['source_repo']}:{chunk['file_path']}:{body[:500]}"
         part = int(chunk.get("part", 0) or 0)
         if part:
             id_key = f"{id_key}#p{part}"
@@ -794,6 +802,7 @@ def _upsert_chunks(collection: chromadb.Collection, chunks: list[dict], label: s
                 "heading_hierarchy": " > ".join(chunk["heading_hierarchy"]),
                 "page_url": chunk["page_url"],
                 "part": part,
+                "context": chunk.get("context", "") or "",
             }
         )
 
