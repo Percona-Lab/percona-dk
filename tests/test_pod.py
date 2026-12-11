@@ -235,3 +235,37 @@ def test_collect_chunks_skips_file_that_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(ingest, "load_doc_text", flaky)
     chunks = ingest.collect_chunks("percona/percona-toolkit", repo)
     assert {c["file_path"] for c in chunks} == {"bin/pt-mini"}
+
+
+def test_failed_file_is_reported_and_forgotten(tmp_path, monkeypatch):
+    slug = "percona/percona-toolkit"
+    repo = _toolkit_repo(tmp_path)
+    real = ingest.load_doc_text
+
+    def flaky(path, rel=None):
+        # Hashing sees the file fine; chunking later fails for pt-gone.
+        if path.name == "pt-gone" and flaky.calls:
+            raise ValueError("boom")
+        flaky.calls += 1 if path.name == "pt-gone" else 0
+        return real(path, rel)
+
+    flaky.calls = 0
+    monkeypatch.setattr(ingest, "load_doc_text", flaky)
+    hashes = ingest._scan_file_hashes(slug, repo)
+    assert "bin/pt-gone" in hashes
+    failed: list[str] = []
+    ingest.collect_chunks(slug, repo, failed=failed)
+    assert failed == ["bin/pt-gone"]
+    ingest._drop_failed(hashes, failed)
+    assert set(hashes) == {"bin/pt-mini"}   # missing from saved state -> "changed" next run
+
+
+def test_hash_falls_back_to_raw_bytes_when_conversion_fails(tmp_path, monkeypatch):
+    repo = _toolkit_repo(tmp_path)
+
+    def boom(path, rel=None):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(ingest, "load_doc_text", boom)
+    hashes = ingest._scan_file_hashes("percona/percona-toolkit", repo)
+    assert set(hashes) == {"bin/pt-mini", "bin/pt-gone"}

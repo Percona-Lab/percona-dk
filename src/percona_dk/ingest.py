@@ -544,24 +544,44 @@ def chunk_file(path: Path, repo_slug: str, rel_path: str, version: str | None = 
     return chunk_markdown(text, repo_slug, rel_path, version, fence_aware=is_pod_rel(rel_path))
 
 
-def _chunk_file_safe(path: Path, repo_slug: str, rel_path: str, version: str | None = None) -> list[dict]:
-    """chunk_file, but a file that fails to convert or chunk is logged and skipped."""
+def _chunk_file_safe(path: Path, repo_slug: str, rel_path: str, version: str | None = None,
+                     failed: list[str] | None = None) -> list[dict]:
+    """chunk_file, but a file that fails to convert or chunk is logged and skipped.
+
+    The path of a failed file is appended to `failed` so the caller can keep
+    its hash out of the saved state and have the file retried next run.
+    """
     try:
         return chunk_file(path, repo_slug, rel_path, version)
     except Exception:
         log.exception("Skipping %s in %s: chunking failed", rel_path, repo_slug)
+        if failed is not None:
+            failed.append(rel_path)
         return []
+
+
+def _drop_failed(hashes: dict[str, str], failed: list[str]) -> None:
+    """Forget the hashes of files that failed to chunk, so they count as changed next run."""
+    for rel_path in failed:
+        hashes.pop(rel_path, None)
 
 
 def _file_digest(path: Path, rel_path: str) -> str:
     """sha256 of a doc file; POD scripts hash their converted text so only doc changes count."""
     if is_pod_rel(rel_path):
-        return hashlib.sha256(load_doc_text(path, rel_path).encode("utf-8")).hexdigest()
+        try:
+            return hashlib.sha256(load_doc_text(path, rel_path).encode("utf-8")).hexdigest()
+        except Exception:
+            log.exception("POD conversion failed for %s; hashing raw bytes", rel_path)
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) -> list[dict]:
-    """Walk all doc files (.md, .rst) in a repo and return chunks."""
+def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None,
+                   failed: list[str] | None = None) -> list[dict]:
+    """Walk all doc files (.md, .rst) in a repo and return chunks.
+
+    Paths of files that failed to chunk are appended to `failed` when given.
+    """
     all_chunks: list[dict] = []
     doc_files = _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, ""), _POD_DIRS.get(repo_slug, ""))
     log.info("Found %d doc files in %s%s", len(doc_files), repo_slug, f"@{version}" if version else "")
@@ -569,7 +589,7 @@ def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) 
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue
-        all_chunks.extend(_chunk_file_safe(doc_file, repo_slug, rel_path, version))
+        all_chunks.extend(_chunk_file_safe(doc_file, repo_slug, rel_path, version, failed))
     log.info("Collected %d chunks from %s%s", len(all_chunks), repo_slug, f"@{version}" if version else "")
     return all_chunks
 
@@ -905,10 +925,12 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
 
             # Re-chunk and upsert changed files
             chunks: list[dict] = []
+            failed: list[str] = []
             for file_path in changed:
                 full_path = repo_path / file_path
                 if full_path.exists():
-                    chunks.extend(_chunk_file_safe(full_path, repo_slug, file_path, branch))
+                    chunks.extend(_chunk_file_safe(full_path, repo_slug, file_path, branch, failed))
+            _drop_failed(current_hashes, failed)
 
             if chunks:
                 if _INTERACTIVE:
@@ -920,7 +942,9 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
             # First time seeing this repo+branch - full chunk and embed
             if _INTERACTIVE:
                 print(f"\033[A\033[2K  [{idx}/{total_repos}] {label}  (new - full ingest)...", flush=True)
-            chunks = collect_chunks(repo_slug, repo_path, branch)
+            failed = []
+            chunks = collect_chunks(repo_slug, repo_path, branch, failed)
+            _drop_failed(current_hashes, failed)
             if _INTERACTIVE:
                 print(f"\n  Embedding {len(chunks)} chunks ({label})...", flush=True)
             if chunks:
