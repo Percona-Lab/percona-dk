@@ -11,7 +11,7 @@ from percona_dk.retrieval import (
     search,
     wants_release_notes,
 )
-from tests.test_retrieval import KNOWN, _lexical, _make, ids
+from test_retrieval import KNOWN, _lexical, _make, ids
 
 
 @pytest.mark.parametrize("path", [
@@ -63,6 +63,14 @@ def test_community_is_never_release_notes():
     "operator 1.20.0 changes",
     "changelog for pg_tde",
     "bugs fixed in PMM 3.2",
+    "what changed in 8.4",
+    "changelog",
+    "8.0.36 bug",
+    "new features in PS 8.4",
+    "deprecated in 8.4",
+    "removed in 8.4",
+    "which version introduced clone SST",
+    "operator v1.20.0 changes",
 ])
 def test_release_queries(query):
     assert wants_release_notes(query)
@@ -75,6 +83,11 @@ def test_release_queries(query):
     "configure binlog in Percona Server 8.4",
     "ERROR 1205 (HY000): Lock wait timeout exceeded",
     "install percona-release on Ubuntu",
+    "how to release a backup lock",
+    "release the GTID",
+    "apply changes to the custom resource",
+    "fixed-size buffer",
+    "connect to 10.0.0.1",
 ])
 def test_other_queries(query):
     assert not wants_release_notes(query)
@@ -158,6 +171,14 @@ def test_demotion_keeps_distance(monkeypatch):
     ("operator 1.20.0 changes",
      "docs/ReleaseNotes/Kubernetes-Operator-for-PXC-RN1.20.01.md", False),
     ("what's new in XtraBackup 8.4.0-8", "docs/backup-8.4.0-8.md", False),
+    # x.y.z without a build matches every build of it; a "v" is ignored
+    ("8.0.36 bug", "docs/release-notes/8.0/8.0.36-28.md", True),
+    ("PS 8.4.11 release notes", "docs/release-notes/8.4.11-12.md", True),
+    ("PS 8.4.1 release notes", "docs/release-notes/8.4.11-12.md", False),
+    ("PS 8.4.1 release notes", "docs/release-notes/8.4.1.md", True),
+    ("operator v1.20.0 changes",
+     "docs/ReleaseNotes/Kubernetes-Operator-for-PXC-RN1.20.0.md", True),
+    ("connect to 10.0.0.1", "docs/release-notes/10.0.0.md", False),
     ("release notes", "docs/release-notes/8.4.11-12.md", False),
 ])
 def test_names_release_version(query, path, expected):

@@ -54,16 +54,28 @@ DEFAULT_RELEASE_NOTES_PENALTY = 0.3
 # A path segment (folder or file stem) that marks release notes:
 # ReleaseNotes/, RN/, release-notes/, release_notes.rst, CHANGELOG.md, ...
 _RN_SEGMENT = re.compile(r"^(release[-_]?notes.*|rn|changelog)$", re.I)
-# Questions about releases: "release notes", "what's new", "what was fixed",
-# "changes", "changelog" or a specific x.y.z version.
+# Questions about releases: release notes, what's new / what changed,
+# changelog, fixes, deprecations, removals, "which version introduced", or
+# a specific x.y.z version. Plain verbs ("release the lock", "apply
+# changes", "fixed-size") do not count.
 _RN_QUERY = re.compile(
-    r"(?<![\w-])release[sd]?\b|\bchange(?:s|d|log)\b|\bwhat(?:'s|\s+is)\s+new\b"
-    r"|\bnew\s+in\b|\bfixe[sd]\b|\b\d+\.\d+\.\d+",
+    r"\brelease\s+notes?\b|\breleases\b"
+    r"|\b(?:which|what|latest|new|next|previous|last|this)\s+(?:\w+\s+)?release\b"
+    r"|(?<![\w-])release[sd]?\s+(?:in|of|on|date)\b|\bchangelog\b"
+    r"|\bwhat(?:'s|\s+has|\s+have)?\s+changed\b"
+    r"|\bchanges?\s+(?:in|since|between)\s+(?:v?\d|version|release|the\s+latest)"
+    r"|\bwhat(?:'s|\s+is|\s+are)?\s+new\b|\bnew\s+in\b|\bnew\s+features?\b"
+    r"|\bfixe[sd]\s+in\b|\bwhat\s+(?:was|were|is|are|got|has\s+been)\s+fixed\b"
+    r"|\bbugs?\b(?:\s+fix(?:es|ed)?)?\s+in\s+v?\d|\bbug\s+fix(?:es)?\b"
+    r"|\bdeprecat\w*|\bremoved\s+in\b|\bintroduced\b",
     re.I,
 )
 
-# A specific version in a query: 8.4.11-12, 1.20.0, 8.4.0-8.
-_VERSION_RE = re.compile(r"(?<![\w.])\d+\.\d+\.\d+(?:-\d+)?(?![\w.-]*\d)")
+# A specific version in a query: 8.4.11-12, 1.20.0, v1.20.0, 8.4.0-8.
+# Group 1 is x.y.z, group 2 the optional build suffix. Four-part numbers
+# (an IP such as 10.0.0.1) are not versions.
+_VERSION_RE = re.compile(
+    r"(?<![\w.])v?(\d+\.\d+\.\d+)(?:-(\d+))?(?![\w.-]*\d|\.\d)", re.I)
 
 _penalty_warned = False
 _rn_penalty_warned = False
@@ -169,18 +181,23 @@ def is_release_notes(meta: dict) -> bool:
 def wants_release_notes(query: str) -> bool:
     """True when the query asks about releases, changes or a specific
     x.y.z version: release notes are then not demoted."""
-    return _RN_QUERY.search(query) is not None
+    return (_RN_QUERY.search(query) is not None
+            or _VERSION_RE.search(query) is not None)
 
 
 def is_release_of_query_version(meta: dict, query: str) -> bool:
     """True for a release-notes page whose path names a version the query
-    asks about (x.y.z or x.y.z-n, matched whole: 8.4.11-1 is not
-    8.4.11-12)."""
+    asks about. x.y.z-n must match exactly (8.4.11-1 is not 8.4.11-12);
+    x.y.z alone also matches any build of it (8.0.36 matches 8.0.36-28).
+    A leading "v" in the query is ignored."""
     if not is_release_notes(meta):
         return False
     path = meta.get("file_path") or meta.get("page_url") or ""
-    for version in _VERSION_RE.findall(query):
-        pattern = rf"(?<![\d.]){re.escape(version)}(?![\d]|[.-]\d)"
+    for xyz, build in _VERSION_RE.findall(query):
+        if build:
+            pattern = rf"(?<![\d.]){re.escape(xyz)}-{build}(?!\d|\.\d)"
+        else:
+            pattern = rf"(?<![\d.]){re.escape(xyz)}(?!\d|\.\d)"
         if re.search(pattern, path):
             return True
     return False
