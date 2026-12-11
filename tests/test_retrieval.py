@@ -18,6 +18,7 @@ from percona_dk.retrieval import (
     collapse_by_page,
     community_where,
     docs_where,
+    no_docs_note,
     search,
     to_chroma_shape,
 )
@@ -135,6 +136,12 @@ def test_penalty_env_invalid_falls_back(col, monkeypatch):
     assert retrieval._community_penalty() == 0.05
 
 
+@pytest.mark.parametrize("raw", ["nan", "inf", "-0.1"])
+def test_penalty_env_non_finite_or_negative_falls_back(monkeypatch, raw):
+    monkeypatch.setenv("COMMUNITY_PENALTY", raw)
+    assert retrieval._community_penalty() == retrieval.DEFAULT_COMMUNITY_PENALTY
+
+
 def test_default_penalty_is_008(monkeypatch):
     monkeypatch.delenv("COMMUNITY_PENALTY", raising=False)
     assert retrieval.DEFAULT_COMMUNITY_PENALTY == 0.08
@@ -159,14 +166,46 @@ def test_source_all_matches_previous_behaviour(col):
 def test_unindexed_version_returns_community_and_note(col):
     out = search(col, "pxc bootstrap", 6, "9.9", "auto", KNOWN)
     assert {"f1", "f2"} <= set(ids(out))
+    metas = [c.meta for c in out]
     text = format_search_markdown(
         "pxc bootstrap", to_chroma_shape(out), "9.9", lambda: {},
-        known_versions=KNOWN)
-    assert "No docs are indexed for version 9.9; showing community results." in text
-    plain = format_search_markdown(
-        "pxc bootstrap", to_chroma_shape(out), "8.4", lambda: {},
-        known_versions=KNOWN)
-    assert "No docs are indexed" not in plain
+        note=no_docs_note("9.9", "auto", KNOWN, metas))
+    assert text.startswith(
+        "No docs are indexed for version 9.9; showing unversioned docs "
+        "and community results.")
+    assert no_docs_note("8.4", "auto", KNOWN, metas) is None
+
+
+def test_no_docs_note_wording_per_source():
+    assert no_docs_note("9.9", "docs", KNOWN, []) == (
+        "No docs are indexed for version 9.9; showing unversioned docs only.")
+    assert "community results" in no_docs_note("9.9", "all", KNOWN, [])
+    assert no_docs_note("9.9", "community", KNOWN, []) is None
+    assert no_docs_note(None, "auto", KNOWN, []) is None
+
+
+def test_no_docs_note_skipped_without_versions_map():
+    # An empty map means "could not tell" (no index yet, scan failed).
+    assert no_docs_note("8.4", "auto", set(), []) is None
+
+
+def test_no_docs_note_skipped_for_single_branch_product_docs():
+    pmm = {"source_repo": "percona/pmm", "version": "", "page_url":
+           "https://docs.percona.com/percona-monitoring-and-management/3/"
+           "install.html"}
+    forum = {"source_repo": "percona-forums", "version": "",
+             "page_url": "https://forums.percona.com/t/pmm/3/1"}
+    assert no_docs_note("3", "auto", KNOWN, [pmm]) is None
+    assert no_docs_note("3", "docs", KNOWN, [pmm]) is None
+    # A forum URL that happens to contain /3/ is not docs for version 3.
+    assert no_docs_note("3", "auto", KNOWN, [forum]) is not None
+
+
+def test_note_rendered_on_empty_results():
+    empty = to_chroma_shape([])
+    note = no_docs_note("9.9", "docs", KNOWN, [])
+    text = format_search_markdown("q", empty, "9.9", lambda: {}, note=note)
+    assert text.startswith(note + "\n\nNo results found")
 
 
 def test_auto_returns_at_most_top_k(col):

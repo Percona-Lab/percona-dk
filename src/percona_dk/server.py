@@ -20,7 +20,12 @@ from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, models
-from percona_dk.retrieval import NO_DOCS_NOTE, Source, search as run_search, to_chroma_shape
+from percona_dk.retrieval import (
+    Source,
+    no_docs_note,
+    search as run_search,
+    to_chroma_shape,
+)
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
     FeedbackCategory,
@@ -157,7 +162,9 @@ def _get_repo_versions() -> dict[str, list[str]]:
                     out.setdefault(m["source_repo"], set()).add(v)
             offset += batch
     except Exception:
+        # Not cached: a later call retries (e.g. once the first ingest ran).
         log.warning("Failed to compute repo->versions map", exc_info=True)
+        return {}
     _repo_versions_cache = {r: sorted(vs) for r, vs in out.items()}
     return _repo_versions_cache
 
@@ -299,8 +306,10 @@ def search(req: SearchRequest):
     if repo_suggestion:
         suggestion_parts.append(repo_suggestion.strip())
 
-    if req.version and req.version not in _known_versions():
-        suggestion_parts.insert(0, NO_DOCS_NOTE.format(version=req.version))
+    note = no_docs_note(req.version, req.source, _known_versions(),
+                        [c.meta for c in cands])
+    if note:
+        suggestion_parts.insert(0, note)
     suggestion = "\n\n".join(suggestion_parts) if suggestion_parts else None
     return SearchResponse(query=req.query, results=items, suggestion=suggestion)
 
@@ -335,7 +344,7 @@ def search_get(
     log.info("GET search: %r → %d results", q[:80], len(cands))
     body = format_search_markdown(
         q, to_chroma_shape(cands), version, _get_repo_versions,
-        known_versions=known,
+        note=no_docs_note(version, source, known, [c.meta for c in cands]),
     )
     return PlainTextResponse(body, media_type="text/markdown; charset=utf-8")
 

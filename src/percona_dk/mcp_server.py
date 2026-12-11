@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse
 
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, models
-from percona_dk.retrieval import Source, search, to_chroma_shape
+from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
     FeedbackCategory,
@@ -83,12 +83,21 @@ def _days_since_last_ingest() -> float | None:
     return (time.time() - mtime) / 86400
 
 
+def _reset_index_caches() -> None:
+    """Forget maps computed from the index, so the next request sees what
+    an in-process ingest added."""
+    global _repo_versions_cache, _indexed_repos_cache
+    _repo_versions_cache = None
+    _indexed_repos_cache = None
+
+
 def _background_refresh():
     """Run ingestion in background thread so MCP server starts immediately."""
     try:
         from percona_dk.ingest import ingest
         log.info("Auto-refresh: starting background ingestion (data is >%d days old)", REFRESH_DAYS)
         result = ingest()
+        _reset_index_caches()
         log.info("Auto-refresh complete: %d added, %d removed, %d total",
                  result.get("chunks_added", 0), result.get("chunks_deleted", 0),
                  result.get("collection_count", 0))
@@ -271,7 +280,9 @@ def _get_repo_versions() -> dict[str, list[str]]:
                     out.setdefault(m["source_repo"], set()).add(v)
             offset += batch
     except Exception:
+        # Not cached: a later call retries (e.g. once the first ingest ran).
         log.warning("Failed to compute repo->versions map", exc_info=True)
+        return {}
     _repo_versions_cache = {r: sorted(vs) for r, vs in out.items()}
     return _repo_versions_cache
 
@@ -436,7 +447,7 @@ def search_percona_docs(
     log.info("MCP search: %r → %d results", query[:80], len(cands))
     return format_search_markdown(
         query, to_chroma_shape(cands), version, _get_repo_versions,
-        known_versions=known,
+        note=no_docs_note(version, source, known, [c.meta for c in cands]),
     )
 
 

@@ -47,17 +47,19 @@ def format_search_markdown(
     version: str | None,
     get_repo_versions: Callable[[], dict[str, list[str]]],
     *,
-    known_versions: set[str] | None = None,
+    note: str | None = None,
 ) -> str:
     """Render a chroma query result as the Markdown layout agents see.
 
     Used by the `search_percona_docs` MCP tool and by `GET /search`, so
-    both surfaces return identical text.
+    both surfaces return identical text. `note` (e.g. retrieval.no_docs_note)
+    is put first, also when there are no results.
     """
     from percona_dk.repo_registry import suggest_repos
 
+    prefix = f"{note}\n\n" if note else ""
     if not results["documents"] or not results["documents"][0]:
-        msg = "No results found for your query."
+        msg = prefix + "No results found for your query."
         suggestion = suggest_repos(query, 0.0)
         if suggestion:
             msg += suggestion
@@ -80,9 +82,7 @@ def format_search_markdown(
 
     output = "\n---\n".join(output_parts)
 
-    if version and known_versions is not None and version not in known_versions:
-        from percona_dk.retrieval import NO_DOCS_NOTE
-        output = NO_DOCS_NOTE.format(version=version) + "\n\n" + output
+    output = prefix + output
 
     # If any returned chunk is from a multi-version repo, hint that the
     # caller can scope to a specific version. Helps the model avoid

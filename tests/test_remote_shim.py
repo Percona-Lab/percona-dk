@@ -276,7 +276,8 @@ def test_rest_feedback(corpus):  # noqa: F811
 
 def test_post_search_unindexed_version_note_in_suggestion(corpus):  # noqa: F811
     client = TestClient(server.app)
-    note = "No docs are indexed for version 9.9; showing community results."
+    note = ("No docs are indexed for version 9.9; showing unversioned docs "
+            "and community results.")
     r = client.post("/search", json={"query": "pxc bootstrap", "version": "9.9"})
     assert r.status_code == 200
     assert (r.json()["suggestion"] or "").startswith(note)

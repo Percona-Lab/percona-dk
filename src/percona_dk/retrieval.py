@@ -35,7 +35,10 @@ DEFAULT_COMMUNITY_PENALTY = 0.08
 OVERFETCH_FACTOR = 3
 OVERFETCH_CAP = 60
 
-NO_DOCS_NOTE = "No docs are indexed for version {version}; showing community results."
+NO_DOCS_NOTE = ("No docs are indexed for version {version}; showing "
+                "unversioned docs and community results.")
+NO_DOCS_NOTE_DOCS_ONLY = ("No docs are indexed for version {version}; "
+                          "showing unversioned docs only.")
 
 # Hybrid mode (dense + keyword, fused with RRF). On unless HYBRID is falsy.
 DEFAULT_COMMUNITY_RRF_WEIGHT = 0.7
@@ -49,22 +52,25 @@ _hybrid_warned = False
 
 
 def _community_penalty() -> float:
-    """COMMUNITY_PENALTY from the environment; invalid values fall back to
-    the default with a warning logged once."""
+    """COMMUNITY_PENALTY from the environment; invalid, non-finite or
+    negative values fall back to the default with a warning logged once."""
     global _penalty_warned
     raw = os.getenv("COMMUNITY_PENALTY")
     if raw is None or raw.strip() == "":
         return DEFAULT_COMMUNITY_PENALTY
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
-        if not _penalty_warned:
-            log.warning(
-                "Invalid COMMUNITY_PENALTY=%r; using %s",
-                raw, DEFAULT_COMMUNITY_PENALTY,
-            )
-            _penalty_warned = True
-        return DEFAULT_COMMUNITY_PENALTY
+        value = float("nan")
+    if 0 <= value < float("inf"):  # rejects nan, inf and negatives
+        return value
+    if not _penalty_warned:
+        log.warning(
+            "Invalid COMMUNITY_PENALTY=%r; using %s",
+            raw, DEFAULT_COMMUNITY_PENALTY,
+        )
+        _penalty_warned = True
+    return DEFAULT_COMMUNITY_PENALTY
 
 
 def _hybrid_enabled() -> bool:
@@ -123,6 +129,28 @@ def docs_where(version: str | None) -> dict:
 
 def community_where() -> dict:
     return {"source_repo": {"$in": sorted(COMMUNITY_SOURCES)}}
+
+
+def no_docs_note(version: str | None, source: Source,
+                 known_versions: set[str],
+                 metadatas: list[dict]) -> str | None:
+    """The note for a version no docs are tagged with, or None.
+
+    No note without a version, for source="community" (version ignored),
+    or when known_versions is empty (versions map unavailable: unknown is
+    not the same as missing). Also none when a returned doc's URL is
+    published under that version, as for single-branch products such as
+    PMM (version="3"): their docs are untagged but match.
+    """
+    if (not version or source == "community" or not known_versions
+            or version in known_versions):
+        return None
+    segment = f"/{version}/"
+    if any(m.get("source_repo") not in COMMUNITY_SOURCES
+           and segment in (m.get("page_url") or "") for m in metadatas):
+        return None
+    template = NO_DOCS_NOTE_DOCS_ONLY if source == "docs" else NO_DOCS_NOTE
+    return template.format(version=version)
 
 
 @dataclass
