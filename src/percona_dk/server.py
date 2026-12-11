@@ -473,7 +473,7 @@ def _document_page(repo: str, path: str, version: str | None, max_chars: int, of
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid path")
 
-    content = load_doc_text(file_path)
+    content = load_doc_text(file_path, path)
     if offset > 0 and offset >= len(content):
         raise HTTPException(
             status_code=400,

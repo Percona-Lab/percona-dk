@@ -566,7 +566,7 @@ def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, st
     except ValueError:
         return None, "Error: Invalid path."
 
-    return load_doc_text(file_path), None
+    return load_doc_text(file_path, path), None
 
 
 @mcp.tool()

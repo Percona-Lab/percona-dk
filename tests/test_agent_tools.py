@@ -67,6 +67,8 @@ FILES = {
     "percona_pxb-docs__8.0/docs/backup-overview.md": "# Backup overview\n\nXtraBackup 8.0 uses --backup.\n",
     "percona_pxb-docs__8.4/docs/backup-overview.md": "# Backup overview\n\nXtraBackup 8.4 uses --backup with redo log archiving.\n",
     "percona_percona-toolkit/docs/pt-online-schema-change.md": BIG_PAGE,
+    "percona_percona-toolkit/bin/pt-kill": (
+        "#!/usr/bin/env perl\nuse strict;\n\n=pod\n\n=head1 NAME\n\npt-kill - Kill queries.\n\n=cut\n\nmy $x = 1;\n"),
     "percona-forums/t/123/1.md": "# PXC node will not join\n\nCheck grastate.dat safe_to_bootstrap.\n",
     "percona-community-blog/posts/valkey-tips.md": "# Valkey tips\n\nUse io-threads.\n",
 }
@@ -174,6 +176,12 @@ def test_get_doc_by_repo_path_version_unchanged(corpus):
                                    path="docs/backup-overview.md", version="8.0")
     out = call_tool("get_percona_doc", repo="pxb-docs", path="docs/backup-overview.md")
     assert "multiple indexed versions" in out
+
+
+def test_get_doc_pod_script_returns_markdown(corpus):
+    out = call_tool("get_percona_doc", repo="percona-toolkit", path="bin/pt-kill")
+    assert out.startswith("# pt-kill") and "Kill queries." in out
+    assert "use strict" not in out and "my $x" not in out
 
 
 def test_get_doc_requires_url_or_repo_and_path(corpus):

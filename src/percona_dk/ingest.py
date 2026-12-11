@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 from percona_dk import models
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk.pod import is_pod_script, load_doc_text
+from percona_dk.pod import POD_DIRS, is_pod_rel, is_pod_script, load_doc_text
 
 # Find .env relative to repo root so CLI commands work regardless of cwd.
 _pkg_dir = Path(__file__).resolve().parent.parent.parent
@@ -200,10 +200,13 @@ def _build_page_url(repo_slug: str, file_path: str, version: str | None = None) 
     GitHub source URL for repos that aren't published on docs.percona.com.
     """
     rel = file_path
+    pod_dir = _POD_DIRS.get(repo_slug)
+    if pod_dir and is_pod_rel(rel, pod_dir):
+        rel = rel[len(pod_dir) + 1:]
     # Strip the repo's doc-source folder prefix. Most repos keep docs under
     # docs/ (or source/ for older Sphinx layouts); pg_tde uses
     # documentation/docs/. Most-specific prefix first.
-    for prefix in ("documentation/docs/", "docs/", "source/", "bin/"):
+    for prefix in ("documentation/docs/", "docs/", "source/"):
         if rel.startswith(prefix):
             rel = rel[len(prefix):]
             break
@@ -396,10 +399,34 @@ def _make_chunks(
     ]
 
 
-def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | None = None) -> list[dict]:
-    """Split a Markdown file into chunks at h2/h3 boundaries."""
+def _fenced_spans(text: str) -> list[tuple[int, int]]:
+    """Offsets of fenced code blocks (fence line through closing fence line)."""
+    spans: list[tuple[int, int]] = []
+    open_at: int | None = None
+    for ls, le in _line_spans(text):
+        if _FENCE_RE.match(text[ls:le]):
+            if open_at is None:
+                open_at = ls
+            else:
+                spans.append((open_at, le))
+                open_at = None
+    if open_at is not None:
+        spans.append((open_at, len(text)))
+    return spans
+
+
+def chunk_markdown(text: str, repo_slug: str, file_path: str, version: str | None = None,
+                   fence_aware: bool = False) -> list[dict]:
+    """Split a Markdown file into chunks at h2/h3 boundaries.
+
+    With fence_aware, `#` lines inside fenced code are not headings. Off by
+    default so existing Markdown chunking (and chunk ids) stay unchanged.
+    """
+    fenced = _fenced_spans(text) if fence_aware else []
     headings: list[tuple[int, int, str]] = []
     for m in _HEADING_RE.finditer(text):
+        if any(a <= m.start() < b for a, b in fenced):
+            continue
         headings.append((m.start(), len(m.group(1)), m.group(2).strip()))
 
     page_url = _build_page_url(repo_slug, file_path, version)
@@ -489,12 +516,7 @@ _DOC_ROOTS: dict[str, str] = {
 }
 
 
-# Repos whose per-tool documentation is POD inside executable scripts. Each
-# listed folder's scripts are indexed as one page per tool (bin/pt-kill ->
-# <slug>/pt-kill.html). Symlinked aliases are skipped.
-_POD_DIRS: dict[str, str] = {
-    "percona/percona-toolkit": "bin",
-}
+_POD_DIRS = POD_DIRS
 
 
 # Scripts with POD but no published page (docs.percona.com 404s), so no valid URL.
@@ -515,10 +537,27 @@ def _find_doc_files(repo_path: Path, doc_root: str = "", pod_dir: str = "") -> l
 
 def chunk_file(path: Path, repo_slug: str, rel_path: str, version: str | None = None) -> list[dict]:
     """Read one doc file and chunk it by type (.rst, POD script, else Markdown)."""
-    text = load_doc_text(path)
+    text = load_doc_text(path, rel_path)
     if path.suffix == ".rst":
         return chunk_rst(text, repo_slug, rel_path, version)
-    return chunk_markdown(text, repo_slug, rel_path, version)
+    # POD output holds code samples with `#` comment lines: not headings.
+    return chunk_markdown(text, repo_slug, rel_path, version, fence_aware=is_pod_rel(rel_path))
+
+
+def _chunk_file_safe(path: Path, repo_slug: str, rel_path: str, version: str | None = None) -> list[dict]:
+    """chunk_file, but a file that fails to convert or chunk is logged and skipped."""
+    try:
+        return chunk_file(path, repo_slug, rel_path, version)
+    except Exception:
+        log.exception("Skipping %s in %s: chunking failed", rel_path, repo_slug)
+        return []
+
+
+def _file_digest(path: Path, rel_path: str) -> str:
+    """sha256 of a doc file; POD scripts hash their converted text so only doc changes count."""
+    if is_pod_rel(rel_path):
+        return hashlib.sha256(load_doc_text(path, rel_path).encode("utf-8")).hexdigest()
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) -> list[dict]:
@@ -530,7 +569,7 @@ def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) 
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue
-        all_chunks.extend(chunk_file(doc_file, repo_slug, rel_path, version))
+        all_chunks.extend(_chunk_file_safe(doc_file, repo_slug, rel_path, version))
     log.info("Collected %d chunks from %s%s", len(all_chunks), repo_slug, f"@{version}" if version else "")
     return all_chunks
 
@@ -542,7 +581,7 @@ def _scan_file_hashes(repo_slug: str, repo_path: Path) -> dict[str, str]:
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue
-        hashes[rel_path] = hashlib.sha256(doc_file.read_bytes()).hexdigest()
+        hashes[rel_path] = _file_digest(doc_file, rel_path)
     return hashes
 
 
@@ -869,7 +908,7 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
             for file_path in changed:
                 full_path = repo_path / file_path
                 if full_path.exists():
-                    chunks.extend(chunk_file(full_path, repo_slug, file_path, branch))
+                    chunks.extend(_chunk_file_safe(full_path, repo_slug, file_path, branch))
 
             if chunks:
                 if _INTERACTIVE:

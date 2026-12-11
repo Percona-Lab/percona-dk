@@ -37,19 +37,28 @@ def extract_pod(source: str) -> str:
 # --- inline formatting codes -------------------------------------------------
 
 def _entity(name: str) -> str:
+    """Character for an E<name> code; unknown or invalid names yield ''."""
     name = name.strip()
-    if name.startswith("0x"):
-        return chr(int(name[2:], 16))
-    if name.startswith("0") and name[1:].isdigit():
-        return chr(int(name, 8))
-    if name.isdigit():
-        return chr(int(name))
+    try:
+        if name.lower().startswith("0x"):
+            cp = int(name[2:], 16)
+        elif name.startswith("0") and len(name) > 1:
+            cp = int(name, 8)
+        elif name.isdigit():
+            cp = int(name)
+        else:
+            cp = None
+    except (ValueError, OverflowError):
+        return ""
+    if cp is not None:
+        valid = 0 < cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF
+        return chr(cp) if valid else ""
     if name == "verbar":
         return "|"
     if name == "sol":
         return "/"
-    cp = html.entities.name2codepoint.get(name)
-    return chr(cp) if cp else f"&{name};"
+    named = html.entities.name2codepoint.get(name)
+    return chr(named) if named else ""
 
 
 def _find_close(text: str, start: int, n: int) -> int:
@@ -65,7 +74,7 @@ def _find_close(text: str, start: int, n: int) -> int:
             depth += 1
             i = m.end()
             continue
-        if text[i] == ">":
+        if text[i] == ">" and text[i - 1:i] != "-":
             if depth == 0:
                 return i
             depth -= 1
@@ -101,14 +110,16 @@ def _code(letter: str, content: str, plain: bool) -> str:
     if letter == "L":
         return _link(content)
     if letter == "S":
-        return _inline(content, plain=plain).replace(" ", " ")
+        return _inline(content, plain=plain).replace(" ", "\u00a0")
+    if letter in ("B", "I"):
+        inner = _inline(content, plain=plain)
+        if plain or not inner.strip():
+            return inner
+        mark = "**" if letter == "B" else "*"
+        return f"{mark}{inner}{mark}"
     inner = _inline(content, plain=True)
     if plain or not inner:
         return inner
-    if letter == "B":
-        return f"**{_inline(content)}**"
-    if letter == "I":
-        return f"*{_inline(content)}*"
     if letter in ("C", "F"):
         fence = "``" if "`" in inner else "`"
         return f"{fence}{inner}{fence}"
@@ -117,17 +128,19 @@ def _code(letter: str, content: str, plain: bool) -> str:
 
 def _inline(text: str, plain: bool = False) -> str:
     out: list[str] = []
+    failed: set[int] = set()   # opener widths whose close was not found; later ones stay literal
     i = 0
     while i < len(text):
         m = _OPEN_RE.match(text, i)
-        if not m:
+        n = len(m.group(2)) if m else 0
+        if not m or n in failed:
             out.append(text[i])
             i += 1
             continue
-        n = len(m.group(2))
         start = m.end() + (1 if n > 1 else 0)
         end = _find_close(text, start, n)
         if end == -1:
+            failed.add(n)
             out.append(text[i])
             i += 1
             continue
@@ -269,20 +282,37 @@ def pod_to_markdown(pod: str, title: str | None = None) -> str:
 
 # --- script files --------------------------------------------------------------
 
+# Repos whose per-tool documentation is POD inside executable scripts, and the
+# folder holding them. Each script is one page (bin/pt-kill -> <slug>/pt-kill.html).
+POD_DIRS: dict[str, str] = {
+    "percona/percona-toolkit": "bin",
+}
+
+
+def is_pod_rel(rel_path: str, pod_dir: str | None = None) -> bool:
+    """True for a repo-relative `<pod_dir>/<name>` path with no extension (top level only)."""
+    p = Path(rel_path)
+    dirs = {pod_dir} if pod_dir else set(POD_DIRS.values())
+    return not p.suffix and len(p.parts) == 2 and p.parts[0] in dirs
+
+
+def _has_pod(text: str) -> bool:
+    return bool(re.search(r"^=head1\b", text, re.MULTILINE))
+
+
 def is_pod_script(path: Path) -> bool:
-    """True for an extension-less file in a `bin` directory that contains POD."""
-    if path.suffix or path.parent.name != "bin" or path.is_symlink() or not path.is_file():
+    """True for a regular file (not a symlink) that contains POD."""
+    if path.is_symlink() or not path.is_file():
         return False
     try:
-        head = path.read_text(encoding="utf-8", errors="replace")
+        return _has_pod(path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return False
-    return bool(re.search(r"^=head1\b", head, re.MULTILINE))
 
 
-def load_doc_text(path: Path) -> str:
-    """Text of a doc file; POD scripts are converted to Markdown, everything else is read as is."""
+def load_doc_text(path: Path, rel_path: str | None = None) -> str:
+    """Text of a doc file; POD scripts (by repo-relative path) become Markdown, others are read as is."""
     text = path.read_text(encoding="utf-8", errors="replace")
-    if path.suffix or path.parent.name != "bin" or not re.search(r"^=head1\b", text, re.MULTILINE):
+    if rel_path is None or not is_pod_rel(rel_path) or not _has_pod(text):
         return text
     return pod_to_markdown(extract_pod(text), title=path.name)

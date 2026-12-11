@@ -1,5 +1,9 @@
 """POD -> Markdown conversion and its use in ingest."""
+import re
+import time
 from pathlib import Path
+
+import pytest
 
 from percona_dk import ingest
 from percona_dk.pod import extract_pod, is_pod_script, load_doc_text, pod_to_markdown
@@ -71,7 +75,7 @@ def test_multi_angle_code():
 
 def test_nested_codes_and_entities():
     out = md("B<I<both>> E<lt>tag E<gt> E<amp> E<0x41> E<66> E<verbar> E<sol>\n")
-    assert "***both***" in out or "**" in out
+    assert out.startswith("***both***")
     assert "<tag > & A B | /" in out
 
 
@@ -108,9 +112,9 @@ def test_is_pod_script_and_load(tmp_path: Path):
     plain.write_text("#!/bin/sh\necho hi\n")
     assert is_pod_script(tool) and not is_pod_script(plain)
     assert not is_pod_script(tmp_path / "README.md")
-    text = load_doc_text(tool)
+    text = load_doc_text(tool, "bin/pt-x")
     assert text.startswith("# pt-x") and "does x" in text and "use strict" not in text
-    assert load_doc_text(tmp_path / "bin" / "helper") == "#!/bin/sh\necho hi\n"
+    assert load_doc_text(tmp_path / "bin" / "helper", "bin/helper") == "#!/bin/sh\necho hi\n"
 
 
 def test_ingest_collects_pod_chunks(tmp_path: Path):
@@ -132,3 +136,102 @@ def test_ingest_collects_pod_chunks(tmp_path: Path):
     assert any("--busy-time" in c["text"] for c in kill)
     assert {"bin/pt-kill": 1}.keys() <= set(ingest._scan_file_hashes("percona/percona-toolkit", repo))
     assert "bin/pt-old" not in ingest._scan_file_hashes("percona/percona-toolkit", repo)
+
+
+FIXTURE = Path(__file__).parent / "fixtures" / "pt-mini"
+
+
+@pytest.mark.parametrize("name", ["089", "0xZZ", "0x110000", "99999999999", "", "0", "0xD800", "nosuch"])
+def test_malformed_entities_do_not_crash(name):
+    out = md(f"a E<{name}> b\n")
+    assert out.strip() == "a  b" or out.strip().startswith("a")
+    assert "\x00" not in out and "&;" not in out
+
+
+def test_single_angle_code_keeps_arrow():
+    assert "`$a->b`" in md("C<$a->b>\n")
+
+
+def test_unclosed_openers_are_linear():
+    start = time.monotonic()
+    md("B<x " * 3000 + "\n")
+    md("C<< x " * 3000 + "\n")
+    md("B<" * 200 + "x" + ">" * 200 + "\n")
+    assert time.monotonic() - start < 1.5
+
+
+def test_hash_in_verbatim_is_not_a_heading():
+    pod = "=head1 NAME\n\npt-x - y\n\n=head1 USAGE\n\n  # comment\n  pt-x --go\n\n=head1 END\n\nz\n"
+    chunks = ingest.chunk_markdown(md(pod, title="pt-x"), "percona/percona-toolkit", "bin/pt-x", fence_aware=True)
+    assert [c["heading_hierarchy"][-1] for c in chunks] == ["pt-x", "USAGE", "END"]
+    assert "# comment" in chunks[1]["text"]
+    plain = ingest.chunk_markdown(md(pod, title="pt-x"), "percona/percona-toolkit", "bin/pt-x")
+    assert len(plain) > len(chunks)  # default behaviour for .md files is unchanged
+
+
+def test_fixture_script_has_no_perl_outside_fences():
+    text = load_doc_text(FIXTURE, "bin/pt-mini")
+    outside = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    for needle in ("use strict", "sub ", "my $", "print \"done"):
+        assert needle not in outside
+    assert "# pt-mini" in text and "`--bar`" in text and "# a shell comment" in text
+    chunks = ingest.chunk_file(FIXTURE, "percona/percona-toolkit", "bin/pt-mini")
+    assert {c["heading_hierarchy"][-1] for c in chunks} == {"pt-mini", "SYNOPSIS", "OPTIONS"}
+
+
+def _toolkit_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "bin").mkdir(parents=True)
+    (repo / "bin" / "pt-mini").write_text(FIXTURE.read_text())
+    (repo / "bin" / "pt-gone").write_text(FIXTURE.read_text())
+    return repo
+
+
+def test_pod_hash_ignores_perl_only_changes(tmp_path):
+    slug = "percona/percona-toolkit"
+    repo = _toolkit_repo(tmp_path)
+    before = ingest._scan_file_hashes(slug, repo)
+    script = repo / "bin" / "pt-mini"
+    script.write_text(script.read_text().replace("my $x = 1;", "my $x = 2; # tweak"))
+    assert ingest._scan_file_hashes(slug, repo) == before
+    script.write_text(script.read_text().replace("Do foo.", "Do foo well."))
+    after = ingest._scan_file_hashes(slug, repo)
+    assert after["bin/pt-mini"] != before["bin/pt-mini"]
+    assert after["bin/pt-gone"] == before["bin/pt-gone"]
+
+
+def test_removed_tool_disappears_from_hashes(tmp_path):
+    slug = "percona/percona-toolkit"
+    repo = _toolkit_repo(tmp_path)
+    before = ingest._scan_file_hashes(slug, repo)
+    (repo / "bin" / "pt-gone").unlink()
+    after = ingest._scan_file_hashes(slug, repo)
+    assert [p for p in before if p not in after] == ["bin/pt-gone"]
+
+
+def test_only_top_level_bin_is_pod(tmp_path):
+    f = tmp_path / "other" / "bin" / "x"
+    f.parent.mkdir(parents=True)
+    f.write_text(FIXTURE.read_text())
+    assert load_doc_text(f, "other/bin/x") == FIXTURE.read_text()
+    assert load_doc_text(f) == FIXTURE.read_text()
+
+
+def test_build_page_url_bin_prefix_only_for_pod_repos():
+    assert ingest._build_page_url("percona/percona-toolkit", "bin/pt-kill") == \
+        "https://docs.percona.com/percona-toolkit/pt-kill.html"
+    assert "/bin/" in ingest._build_page_url("percona/unmapped-repo", "bin/pt-kill")
+
+
+def test_collect_chunks_skips_file_that_fails(tmp_path, monkeypatch):
+    repo = _toolkit_repo(tmp_path)
+    real = ingest.load_doc_text
+
+    def flaky(path, rel=None):
+        if path.name == "pt-gone":
+            raise ValueError("boom")
+        return real(path, rel)
+
+    monkeypatch.setattr(ingest, "load_doc_text", flaky)
+    chunks = ingest.collect_chunks("percona/percona-toolkit", repo)
+    assert {c["file_path"] for c in chunks} == {"bin/pt-mini"}
