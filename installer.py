@@ -51,7 +51,7 @@ REPO_NAMES: dict[str, str] = {
     "percona/pxb-docs": "Percona XtraBackup",
     "percona/pdmysql-docs": "Percona Distribution for MySQL",
     "percona/ps-binlog-server-docs": "Percona Binlog Server",
-    "percona/pmm-doc": "Percona Monitoring and Management",
+    "percona/pmm": "Percona Monitoring and Management",
     "percona/psmdb-docs": "Percona Server for MongoDB",
     "percona/pbm-docs": "Percona Backup for MongoDB",
     "percona/pcsm-docs": "Percona ClusterSync for MongoDB",
@@ -121,7 +121,7 @@ STACKS = [
     {
         "name": "Tools and PMM",
         "repos": [
-            "percona/pmm-doc",
+            "percona/pmm",
             "percona/pmm_dump_docs",
             "percona/proxysql-admin-tool-doc",
             "percona/percona-toolkit",
@@ -142,7 +142,7 @@ FALLBACK_MD_COUNTS: dict[str, int] = {
     "percona/pxb-docs": 115,
     "percona/pdmysql-docs": 42,
     "percona/ps-binlog-server-docs": 6,
-    "percona/pmm-doc": 228,
+    "percona/pmm": 228,
     "percona/psmdb-docs": 75,
     "percona/pbm-docs": 147,
     "percona/pcsm-docs": 40,

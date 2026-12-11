@@ -31,7 +31,7 @@ Two kinds of failure, each verified against the live corpus:
 | 🔵 | "Use MongoDB's `mongosync`; Percona has no dedicated migration tool." | It does. [Percona ClusterSync for MongoDB](https://docs.percona.com/percona-clustersync-for-mongodb/) (PCSM, formerly Percona Link, v0.8.1) does change-stream replication for minimal-downtime Atlas-to-PSMDB migration. Truly *zero* downtime is limited because Atlas hides its backend nodes, so plan for minimal. |
 | 🟡 | Emits long-removed flags: `innobackupex`, `--compress=quicklz`, `innodb_track_changed_pages`. | Removed in XtraBackup 8.0, in 8.0.34-29 (ZSTD is now the default), and in PS 8.0.30. Use the `xtrabackup` binary, ZSTD, and `--page-tracking`. A strong model often knows this; a weaker one does not. |
 | 🟡 | Writes `innodb_log_file_size` into a PS 8.4 `my.cnf`. | Removed in 8.4, where `innodb_redo_log_capacity` is the only knob. `search_percona_docs(query, version="8.4")` returns only 8.4-tagged chunks, so the generated config matches the target. |
-| 🟡 | Guesses at operator Custom Resource field names. | The corpus carries each operator's [CR options reference](https://docs.percona.com/percona-operator-for-mongodb/operator.html), so a `PerconaServerMongoDB` (or PXC/PG) manifest cites real fields. |
+| 🟡 | Guesses at operator Custom Resource field names. | The corpus carries each operator's [CR options reference](https://docs.percona.com/percona-operator-for-mongodb/latest/operator.html), so a `PerconaServerMongoDB` (or PXC/PG) manifest cites real fields. |
 
 **Verify in 60 seconds:** ask any of these with **web search off** (the real condition inside most coding agents), first with the connector off, then on. Watch for the removed flag, the wrong-branch config key, or the Percona-specific tool the agent never reaches for.
 
@@ -197,7 +197,7 @@ The installer lets you choose which stacks to index. All repos are public Percon
 | **Kubernetes Operators** | `percona/k8spsmdb-docs` | Operator for MongoDB |
 | **Kubernetes Operators** | `percona/k8spg-docs` | Operator for PostgreSQL |
 | **OpenEverest** | `openeverest/everest-doc` | OpenEverest DBaaS Platform |
-| **Tools and PMM** | `percona/pmm-doc` | Percona Monitoring and Management |
+| **Tools and PMM** | `percona/pmm` | Percona Monitoring and Management (PMM 3) |
 | **Tools and PMM** | `percona/pmm_dump_docs` | PMM Dump |
 | **Tools and PMM** | `percona/proxysql-admin-tool-doc` | ProxySQL Admin Tool |
 | **Tools and PMM** | `percona/percona-toolkit` | Percona Toolkit (RST docs) |
@@ -320,9 +320,25 @@ Use cases this unlocks:
 
 If you just want the default single-user experience, stick with the stdio install from the Quick Start -- no flags needed.
 
+## Search tuning
+
+Search defaults can be overridden in `.env`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HYBRID` | on | Dense vectors plus FTS5 keyword search, fused with RRF. `0`/`false`/`no`/`off` turns it off; `1`/`true`/`yes`/`on` keeps it on; any other value keeps it on and logs a warning. Only runs when the keyword index exists, otherwise search is dense-only. |
+| `COMMUNITY_PENALTY` | `0.08` | Rank penalty applied to forum and blog hits against docs when searching all sources. |
+| `COMMUNITY_RRF_WEIGHT` | `0.7` | Factor on community lists in the hybrid fusion. |
+| `RELEASE_NOTES_PENALTY` | `0.3` | Share (0-1) taken off the rank score of release-notes pages (`ReleaseNotes/`, `RN/`, `release-notes/`, `CHANGELOG`, ...) unless the query mentions releases, changes, what's new, fixes or an x.y.z version. Release notes of an x.y.z version named in the query score 1/(1-p) times instead. `0` turns both off. Strength differs by mode: with `HYBRID` on (default) the factor applies to the RRF score, so a release note ranked first in both lists ends up level with a page ranked about 27th in both; with `HYBRID=0` it scales the cosine score (about 0.8 x 0.3 = 0.24 off, against the additive 0.08 of `COMMUNITY_PENALTY`), which in practice takes release notes out of the top results for other questions. With a `RERANKER`, the cross-encoder reorders the candidates afterwards and can undo the adjustment; it then only decides which candidates reach the reranker. |
+| `RERANKER` | `none` | Optional fastembed cross-encoder (needs the `quality` extra). |
+
+On the 100-question golden set over the full 82k-chunk index, recall@3 went from 0.49 (dense only, penalty 0.05) to 0.62 (hybrid, penalty 0.08) at p95 ~1.6 s. The reranker stays off by default: p95 reached 5.3 s and it lowered recall on top of hybrid. Trade-off: the golden set scores docs pages only, so forum and blog hits are under-valued; community still appears in the top 10 for 75 of 100 questions.
+
 ## Keeping docs up to date
 
 The MCP server **automatically syncs** docs in the background. On each startup, it checks when the last sync ran. If it's been more than 7 days (configurable), it pulls the latest from GitHub and re-embeds only the files that changed - all in the background so the server starts immediately. Existing data stays searchable during the sync.
+
+When an upgrade changes how docs are chunked (the chunk format stored with the sync state), the next sync re-chunks and re-embeds every indexed file once, not only the changed ones. That takes about as long as a first ingest (roughly 20 minutes for the docs-only list on a laptop CPU). A server that auto-syncs does it in the background; while it runs, each file's chunks are briefly missing between their delete and the new upsert, so some searches can miss a page for a moment.
 
 Configure the refresh interval in `.env`:
 

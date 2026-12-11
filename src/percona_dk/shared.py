@@ -46,16 +46,20 @@ def format_search_markdown(
     results: dict,
     version: str | None,
     get_repo_versions: Callable[[], dict[str, list[str]]],
+    *,
+    note: str | None = None,
 ) -> str:
     """Render a chroma query result as the Markdown layout agents see.
 
     Used by the `search_percona_docs` MCP tool and by `GET /search`, so
-    both surfaces return identical text.
+    both surfaces return identical text. `note` (e.g. retrieval.no_docs_note)
+    is put first, also when there are no results.
     """
     from percona_dk.repo_registry import suggest_repos
 
+    prefix = f"{note}\n\n" if note else ""
     if not results["documents"] or not results["documents"][0]:
-        msg = "No results found for your query."
+        msg = prefix + "No results found for your query."
         suggestion = suggest_repos(query, 0.0)
         if suggestion:
             msg += suggestion
@@ -77,6 +81,8 @@ def format_search_markdown(
         )
 
     output = "\n---\n".join(output_parts)
+
+    output = prefix + output
 
     # If any returned chunk is from a multi-version repo, hint that the
     # caller can scope to a specific version. Helps the model avoid
@@ -119,19 +125,36 @@ def format_search_markdown(
 _FORUM_TOPIC_RE = re.compile(r"^https://forums\.percona\.com/t/[^/]+/\d+$")
 
 
-def url_candidates(url: str) -> list[str]:
-    """Spellings of `url` that may match a stored `page_url`, best first.
+_DOCS = "https://docs.percona.com/"
+# Operator docs moved: /percona-operator-for-mysql/pxc|ps/ and unversioned
+# operator paths now redirect to <site>/latest/. Old URL prefix -> new.
+_LEGACY_OPERATOR_PREFIXES = (
+    ("percona-operator-for-mysql/pxc/", "percona-operator-for-xtradb-cluster/latest/"),
+    ("percona-operator-for-mysql/ps/", "percona-operator-for-mysql/latest/"),
+)
+_OPERATOR_SITES = ("percona-operator-for-xtradb-cluster/",
+                   "percona-operator-for-mysql/", "percona-operator-for-mongodb/")
+_VERSION_SEGMENT_RE = re.compile(r"^(latest|\d+\.\d+[^/]*)(/|$)")
 
-    Search results print the canonical form, but agents also paste browser
-    URLs: http vs https, a #fragment or ?query, a trailing slash instead of
-    `.html`, or a forum topic link without the post number.
-    """
-    u = url.strip().split("#", 1)[0].split("?", 1)[0]
-    if u.startswith("http://"):
-        u = "https://" + u[len("http://"):]
-    elif not u.startswith("https://"):
-        u = "https://" + u.lstrip("/")
 
+def _current_operator_url(u: str) -> str | None:
+    """The /latest/ URL a legacy operator docs URL redirects to, or None."""
+    if not u.startswith(_DOCS):
+        return None
+    path = u[len(_DOCS):]
+    for old, new in _LEGACY_OPERATOR_PREFIXES:
+        if path.startswith(old):
+            return _DOCS + new + path[len(old):]
+    for site in _OPERATOR_SITES:
+        if path.startswith(site):
+            rest = path[len(site):]
+            if _VERSION_SEGMENT_RE.match(rest):
+                return None
+            return f"{_DOCS}{site}latest/{rest}"
+    return None
+
+
+def _spellings(u: str) -> list[str]:
     cands = [u]
     if u.endswith("/index.html"):
         cands.append(u[: -len("index.html")])
@@ -145,6 +168,26 @@ def url_candidates(url: str) -> list[str]:
         cands += [u + ".html", u + "/"]
         if _FORUM_TOPIC_RE.match(u):
             cands.append(u + "/1")  # topic link -> its first post
+    return cands
+
+
+def url_candidates(url: str) -> list[str]:
+    """Spellings of `url` that may match a stored `page_url`, best first.
+
+    Search results print the canonical form, but agents also paste browser
+    URLs: http vs https, a #fragment or ?query, a trailing slash instead of
+    `.html`, or a forum topic link without the post number. Legacy operator
+    docs URLs also get the /latest/ URL they redirect to.
+    """
+    u = url.strip().split("#", 1)[0].split("?", 1)[0]
+    if u.startswith("http://"):
+        u = "https://" + u[len("http://"):]
+    elif not u.startswith("https://"):
+        u = "https://" + u.lstrip("/")
+    cands = _spellings(u)
+    current = _current_operator_url(u)
+    if current:
+        cands += _spellings(current)
 
     seen: set[str] = set()
     return [c for c in cands if not (c in seen or seen.add(c))]

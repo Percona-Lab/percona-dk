@@ -258,6 +258,47 @@ def test_get_search_version_scoping(corpus):
     assert "Available versions" not in text  # no hint once the caller scoped
 
 
+def test_empty_results_note_same_on_every_surface(corpus, monkeypatch):
+    # source="docs" for an unindexed version with nothing to show: native
+    # MCP, GET /search and POST /search (suggestion, as the shim shows it)
+    # all carry the docs-only note.
+    monkeypatch.setattr(mcp_server, "search", lambda *a, **k: [])
+    monkeypatch.setattr(server, "run_search", lambda *a, **k: [])
+    note = "No docs are indexed for version 9.9; showing unversioned docs only."
+    tool = call_tool("search_percona_docs", query="xtrabackup", version="9.9",
+                     source="docs")
+    http = TestClient(server.app).get(
+        "/search", params={"q": "xtrabackup", "version": "9.9",
+                           "source": "docs"}).text
+    post = TestClient(server.app).post(
+        "/search", json={"query": "xtrabackup", "version": "9.9",
+                         "source": "docs"}).json()
+    assert tool.startswith(note) and http.startswith(note)
+    assert post["results"] == [] and post["suggestion"].startswith(note)
+
+
+@pytest.mark.parametrize("mod", [mcp_server, server])
+def test_repo_versions_not_cached_on_failure(corpus, monkeypatch, mod):
+    col = mod._collection
+
+    def broken():
+        raise RuntimeError("no index yet")
+    monkeypatch.setattr(mod, "_get_collection", broken)
+    assert mod._get_repo_versions() == {}
+    monkeypatch.setattr(mod, "_get_collection", lambda: col)
+    assert mod._get_repo_versions()["percona/pxb-docs"] == ["8.0", "8.4"]
+
+
+def test_background_refresh_resets_versions_cache(corpus, monkeypatch):
+    from percona_dk import ingest
+    monkeypatch.setattr(mcp_server, "_repo_versions_cache", {"stale": ["1"]})
+    monkeypatch.setattr(mcp_server, "_indexed_repos_cache", {"stale"})
+    monkeypatch.setattr(ingest, "ingest", lambda: {})
+    mcp_server._background_refresh()
+    assert "stale" not in mcp_server._get_repo_versions()
+    assert mcp_server._indexed_repos_cache is None
+
+
 def test_get_search_requires_q(corpus):
     assert TestClient(server.app).get("/search").status_code == 422
 
@@ -307,3 +348,37 @@ def test_give_feedback_description_warns_against_secrets():
             return tools["give_feedback"].description
     desc = asyncio.run(_desc())
     assert "Never include secrets or private data" in desc
+
+
+@pytest.mark.parametrize("old,new", [
+    ("https://docs.percona.com/percona-operator-for-mysql/pxc/backups-ondemand.html",
+     "https://docs.percona.com/percona-operator-for-xtradb-cluster/latest/backups-ondemand.html"),
+    ("https://docs.percona.com/percona-operator-for-xtradb-cluster/backups-ondemand.html",
+     "https://docs.percona.com/percona-operator-for-xtradb-cluster/latest/backups-ondemand.html"),
+    ("https://docs.percona.com/percona-operator-for-mysql/ps/expose.html",
+     "https://docs.percona.com/percona-operator-for-mysql/latest/expose.html"),
+    ("https://docs.percona.com/percona-operator-for-mysql/expose.html",
+     "https://docs.percona.com/percona-operator-for-mysql/latest/expose.html"),
+    ("https://docs.percona.com/percona-operator-for-mongodb/sharding.html",
+     "https://docs.percona.com/percona-operator-for-mongodb/latest/sharding.html"),
+    ("https://docs.percona.com/percona-operator-for-mysql/pxc/",
+     "https://docs.percona.com/percona-operator-for-xtradb-cluster/latest/"),
+    ("docs.percona.com/percona-operator-for-mongodb/RN/x.html",
+     "https://docs.percona.com/percona-operator-for-mongodb/latest/RN/x.html"),
+])
+def test_url_candidates_rewrite_legacy_operator_urls(old, new):
+    cands = url_candidates(old)
+    assert new in cands
+    assert cands.index(new) > 0  # the URL as given still comes first
+
+
+@pytest.mark.parametrize("url", [
+    "https://docs.percona.com/percona-operator-for-mongodb/latest/sharding.html",
+    "https://docs.percona.com/percona-operator-for-mongodb/1.21.0/sharding.html",
+    "https://docs.percona.com/percona-operator-for-postgresql/latest/standby.html",
+    "https://docs.percona.com/percona-server/8.4/a.html",
+])
+def test_url_candidates_leave_current_urls_alone(url):
+    assert not any("/latest/latest/" in c or "/latest/1." in c
+                   for c in url_candidates(url))
+    assert len(url_candidates(url)) == 3
