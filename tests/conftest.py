@@ -17,6 +17,7 @@ from percona_dk import community, ingest, mcp_server, models, retrieval, server
 REAL_INDEX_TESTS = {"test_api.py", "test_verify_ingestion.py"}
 
 SEARCH_ENV = ("HYBRID", "COMMUNITY_PENALTY", "COMMUNITY_RRF_WEIGHT",
+              "RELEASE_NOTES_PENALTY",
               "RERANKER", "RERANK_CANDIDATES", "EMBEDDING_MODEL")
 
 # Module attribute -> path under the tmp data dir.
@@ -36,7 +37,8 @@ def _isolate(request, tmp_path_factory, monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
     for flag in ("_penalty_warned", "_rrf_weight_warned",
-                 "_lexical_missing_warned", "_hybrid_warned"):
+                 "_lexical_missing_warned", "_hybrid_warned",
+                 "_rn_penalty_warned"):
         monkeypatch.setattr(retrieval, flag, False)
     monkeypatch.setattr(models, "_reranker_model", None)
     monkeypatch.setattr(models, "_reranker_retry_at", 0.0)

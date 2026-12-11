@@ -11,8 +11,9 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from percona_dk import models
@@ -45,7 +46,24 @@ DEFAULT_COMMUNITY_RRF_WEIGHT = 0.7
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
+# Release-notes pages: their rank_score is multiplied by (1 - penalty)
+# unless the query asks about releases. Old release notes repeat the
+# product name in every intro and otherwise outrank the how-to pages.
+DEFAULT_RELEASE_NOTES_PENALTY = 0.3
+
+# A path segment (folder or file stem) that marks release notes:
+# ReleaseNotes/, RN/, release-notes/, release_notes.rst, CHANGELOG.md, ...
+_RN_SEGMENT = re.compile(r"^(release[-_]?notes.*|rn|changelog)$", re.I)
+# Questions about releases: "release notes", "what's new", "what was fixed",
+# "changes", "changelog" or a specific x.y.z version.
+_RN_QUERY = re.compile(
+    r"(?<![\w-])release[sd]?\b|\bchange(?:s|d|log)\b|\bwhat(?:'s|\s+is)\s+new\b"
+    r"|\bnew\s+in\b|\bfixe[sd]\b|\b\d+\.\d+\.\d+",
+    re.I,
+)
+
 _penalty_warned = False
+_rn_penalty_warned = False
 _rrf_weight_warned = False
 _lexical_missing_warned = False
 _hybrid_warned = False
@@ -110,6 +128,62 @@ def _community_rrf_weight() -> float:
                     raw, DEFAULT_COMMUNITY_RRF_WEIGHT)
         _rrf_weight_warned = True
     return DEFAULT_COMMUNITY_RRF_WEIGHT
+
+
+def release_notes_penalty() -> float:
+    """RELEASE_NOTES_PENALTY from the environment, in [0, 1]; 0 turns the
+    demotion off. Invalid values fall back to the default, warning once."""
+    global _rn_penalty_warned
+    raw = os.getenv("RELEASE_NOTES_PENALTY")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_RELEASE_NOTES_PENALTY
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if 0 <= value <= 1:  # rejects nan and inf
+        return value
+    if not _rn_penalty_warned:
+        log.warning("Invalid RELEASE_NOTES_PENALTY=%r; using %s",
+                    raw, DEFAULT_RELEASE_NOTES_PENALTY)
+        _rn_penalty_warned = True
+    return DEFAULT_RELEASE_NOTES_PENALTY
+
+
+def is_release_notes(meta: dict) -> bool:
+    """True for an official docs chunk from a release-notes page, judged by
+    its file path (or page URL when there is none)."""
+    if meta.get("source_repo") in COMMUNITY_SOURCES:
+        return False
+    path = meta.get("file_path") or meta.get("page_url") or ""
+    for segment in path.split("/"):
+        stem = segment.rsplit(".", 1)[0] if "." in segment else segment
+        if _RN_SEGMENT.match(stem):
+            return True
+    return False
+
+
+def wants_release_notes(query: str) -> bool:
+    """True when the query asks about releases, changes or a specific
+    x.y.z version: release notes are then not demoted."""
+    return _RN_QUERY.search(query) is not None
+
+
+def demote_release_notes(cands: list[Candidate],
+                         query: str) -> list[Candidate]:
+    """New list with release-notes candidates' rank_score scaled by
+    (1 - RELEASE_NOTES_PENALTY), re-sorted; unchanged for release queries.
+    Works for both cosine (dense) and RRF (hybrid) rank scores."""
+    penalty = release_notes_penalty()
+    if penalty == 0 or wants_release_notes(query):
+        return cands
+    out = [
+        replace(c, rank_score=c.rank_score * (1 - penalty))
+        if is_release_notes(c.meta) else c
+        for c in cands
+    ]
+    out.sort(key=lambda c: c.rank_score, reverse=True)
+    return out
 
 
 def docs_where(version: str | None) -> dict:
@@ -385,7 +459,7 @@ def search(
         found = [c for cands in dense for c in cands]
         if len(dense) > 1:
             found.sort(key=lambda c: c.rank_score, reverse=True)
-    return _finish(found, query, top_k)
+    return _finish(demote_release_notes(found, query), query, top_k)
 
 
 def _finish(found: list[Candidate], query: str,

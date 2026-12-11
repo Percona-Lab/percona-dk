@@ -329,6 +329,7 @@ Search defaults can be overridden in `.env`:
 | `HYBRID` | on | Dense vectors plus FTS5 keyword search, fused with RRF. `0`/`false`/`no`/`off` turns it off; `1`/`true`/`yes`/`on` keeps it on; any other value keeps it on and logs a warning. Only runs when the keyword index exists, otherwise search is dense-only. |
 | `COMMUNITY_PENALTY` | `0.08` | Rank penalty applied to forum and blog hits against docs when searching all sources. |
 | `COMMUNITY_RRF_WEIGHT` | `0.7` | Factor on community lists in the hybrid fusion. |
+| `RELEASE_NOTES_PENALTY` | `0.3` | Share (0-1) taken off the rank score of release-notes pages (`ReleaseNotes/`, `RN/`, `release-notes/`, `CHANGELOG`, ...) unless the query mentions releases, changes, what's new, fixes or an x.y.z version. `0` turns it off. |
 | `RERANKER` | `none` | Optional fastembed cross-encoder (needs the `quality` extra). |
 
 On the 100-question golden set over the full 82k-chunk index, recall@3 went from 0.49 (dense only, penalty 0.05) to 0.62 (hybrid, penalty 0.08) at p95 ~1.6 s. The reranker stays off by default: p95 reached 5.3 s and it lowered recall on top of hybrid. Trade-off: the golden set scores docs pages only, so forum and blog hits are under-valued; community still appears in the top 10 for 75 of 100 questions.
