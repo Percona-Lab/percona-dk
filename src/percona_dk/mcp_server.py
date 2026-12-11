@@ -18,6 +18,9 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk import lifecycle, models
+from percona_dk.retrieval import Source, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
     FeedbackCategory,
@@ -26,7 +29,6 @@ from percona_dk.shared import (
     format_search_markdown,
     paginate,
     resolve_page_url,
-    version_where,
 )
 
 # Try to load .env from multiple locations so the server works
@@ -57,7 +59,6 @@ _data_path = Path(_raw_data)
 DATA_DIR = (_env_dir / _data_path).resolve() if not _data_path.is_absolute() else _data_path.resolve()
 REPOS_DIR = DATA_DIR / "repos"
 CHROMA_DIR = DATA_DIR / "chroma"
-COLLECTION_NAME = "percona_docs"
 REFRESH_DAYS = int(os.getenv("REFRESH_DAYS", "7"))  # auto-refresh if older than N days
 LAST_INGEST_FILE = DATA_DIR / ".last_ingest"
 FEEDBACK_FILE = DATA_DIR / "feedback.jsonl"
@@ -143,7 +144,7 @@ mcp = FastMCP(
         "Monitoring and Management (PMM), and the Percona Operators for "
         "MySQL / PXC / PostgreSQL / MongoDB on Kubernetes.\n\n"
         "VERSIONS: the indexed releases include 9.7, 8.4 and 8.0 for PS / "
-        "PXC / PXB / PDMySQL, 8.0, 7.0 and 6.0 for PSMDB, and 17 and 16 for "
+        "PXC / PXB / PDMySQL, 8.3, 8.0 and 7.0 for PSMDB, and 18, 17 and 16 for "
         "PostgreSQL; use this server for questions about any of them. Pass the "
         "`version` argument to search_percona_docs to scope results to a "
         "specific release when the question is version-sensitive (config "
@@ -170,8 +171,23 @@ def _get_collection() -> chromadb.Collection:
     with _collection_lock:
         if _collection is None:
             client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-            _collection = client.get_collection(COLLECTION_NAME)
+            _collection = client.get_collection(
+                models.collection_name(),
+                embedding_function=models.embedding_function(),
+            )
     return _collection
+
+
+_lexical: LexicalIndex | None = None
+
+
+def _get_lexical() -> LexicalIndex:
+    """Keyword index next to the collection. Each search opens it fresh
+    (read-only), so a re-ingest is picked up without a restart."""
+    global _lexical
+    if _lexical is None:
+        _lexical = LexicalIndex(lexical_path(CHROMA_DIR, models.collection_name()))
+    return _lexical
 
 
 def _warmup() -> None:
@@ -184,9 +200,24 @@ def _warmup() -> None:
         _get_repo_versions()
     except Exception:
         log.warning("Warmup failed; will retry on first request", exc_info=True)
+    models.preload_reranker()
 
 
 _repo_versions_cache: dict[str, list[str]] | None = None
+_indexed_repos_cache: set[str] | None = None
+
+
+def _get_indexed_repos() -> set[str]:
+    """Repos with any chunks (incl. unversioned ones that _get_repo_versions
+    omits). Cached on success; empty (not cached) on failure."""
+    global _indexed_repos_cache
+    if _indexed_repos_cache is None:
+        try:
+            _indexed_repos_cache = lifecycle.repos_with_chunks(_get_collection())
+        except Exception:
+            log.warning("Failed to list indexed repos", exc_info=True)
+            return set()
+    return _indexed_repos_cache
 
 
 def _resolve_repo_dirs(repo: str) -> list:
@@ -297,7 +328,12 @@ async def health(_request: Request) -> JSONResponse:
 
 
 @mcp.tool()
-def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) -> str:
+def search_percona_docs(
+    query: str,
+    top_k: int = 5,
+    version: str | None = None,
+    source: Source = "auto",
+) -> str:
     """Ground-truth Percona lookup for code generation, and the PRIMARY
     knowledge source for any question involving Percona products.
 
@@ -326,7 +362,7 @@ def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) 
 
     Indexes the official Percona doc repos (psmysql-docs, pxc-docs,
     pxb-docs, pdmysql-docs, psmdb-docs, postgresql-docs, pbm-docs,
-    pmm-doc, k8sps-docs, k8spxc-docs, k8spsmdb-docs, k8spg-docs,
+    pmm, k8sps-docs, k8spxc-docs, k8spsmdb-docs, k8spg-docs,
     pg_tde, pgsm-docs, pcsm-docs, percona-toolkit, percona-valkey-doc,
     proxysql-admin-tool-doc, ps-binlog-server-docs, pmm_dump_docs,
     repo-config-docs, everest-doc), plus Percona Community Blog and
@@ -365,29 +401,43 @@ def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) 
         version: Optional product version to scope results to. Indexed
                  versions include:
                    - PS / PXC / PXB / PDMySQL: "9.7", "8.4", "8.0"
-                   - PSMDB: "8.0", "7.0", "6.0"
-                   - PostgreSQL distribution: "17", "16"
+                   - PSMDB: "8.3", "8.0", "7.0"
+                   - PostgreSQL distribution: "18", "17", "16"
                  Operator docs (k8sps/k8spxc/k8spsmdb/k8spg), PMM, PBM,
                  Toolkit, Valkey, pg_tde, pgsm, everest, etc. are
                  single-branch and ignore the version arg.
 
                  NOT indexed: PXB 2.4 (EOL), PS 5.7 (EOL), MongoDB 5.0.
 
-                 When provided, only chunks tagged with that version -
-                 plus version-agnostic content (community blog/forum,
-                 single-branch repos) - are returned. If a query
+                 When provided, source="docs" returns only that
+                 version's docs plus unversioned docs (single-branch
+                 repos). With the default source="auto", community
+                 posts are also included but ranked below docs; with
+                 source="all", every chunk of that version or
+                 unversioned is returned as before. If a query
                  mentions a specific version (e.g. "PXB 8.0.35 release
                  notes"), pass version="8.0" so retrieval is scoped to
                  the right release branch.
+        source: Which content to search. One of:
+                 - "auto" (default): official docs first, with forum and
+                   blog posts mixed in but ranked slightly lower.
+                 - "docs": official Percona documentation only.
+                 - "community": forum threads and community blog only
+                   (the version argument is ignored).
+                 - "all": docs and community with no ranking preference.
+                 The version filter applies to docs; community content
+                 is not versioned.
     """
     top_k = max(1, min(top_k, 20))
     collection = _get_collection()
-    results = collection.query(
-        query_texts=[query], n_results=top_k, where=version_where(version)
+    known = {v for vs in _get_repo_versions().values() for v in vs}
+    cands = search(collection, query, top_k, version, source, known,
+                   lexical=_get_lexical())
+    log.info("MCP search: %r → %d results", query[:80], len(cands))
+    return format_search_markdown(
+        query, to_chroma_shape(cands), version, _get_repo_versions,
+        known_versions=known,
     )
-    n = len(results["documents"][0]) if results["documents"] else 0
-    log.info("MCP search: %r → %d results", query[:80], n)
-    return format_search_markdown(query, results, version, _get_repo_versions)
 
 
 @mcp.tool()
@@ -416,7 +466,7 @@ def get_percona_doc(
     Repos:
       - Multi-version (require `version`): psmysql-docs, pxc-docs,
         pxb-docs, pdmysql-docs, psmdb-docs, postgresql-docs.
-      - Single-branch (ignore `version`): pmm-doc, pbm-docs, k8sps-docs,
+      - Single-branch (ignore `version`): pmm, pbm-docs, k8sps-docs,
         k8spxc-docs, k8spsmdb-docs, k8spg-docs, percona-toolkit, pg_tde,
         pgsm-docs, pcsm-docs, percona-valkey-doc, ps-binlog-server-docs,
         proxysql-admin-tool-doc, pmm_dump_docs, repo-config-docs,
@@ -505,6 +555,29 @@ def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, st
         return None, "Error: Invalid path."
 
     return file_path.read_text(encoding="utf-8", errors="replace"), None
+
+
+@mcp.tool()
+def list_versions(product: str) -> str:
+    """List a Percona product's versions (latest, supported or EOL, from
+    docs.percona.com) and whether this server has each one indexed.
+
+    Use it before answering a version-specific question, to see which
+    versions exist and which you can search with the `version` filter.
+
+    Args:
+        product: Repo slug, short name or product name, e.g.
+            "percona-server", "psmysql-docs", "pxb", "percona/pxb-docs".
+            An unknown product returns the list of known products.
+
+    Returns:
+        A Markdown table: Version | Status | Indexed in DK.
+    """
+    from percona_dk.ingest import _REPO_URL_MAP
+    result = lifecycle.lookup(
+        product, lifecycle.lifecycle_path(CHROMA_DIR), _get_repo_versions(), _REPO_URL_MAP,
+        _get_indexed_repos())
+    return lifecycle.render_markdown(result)
 
 
 @mcp.tool()

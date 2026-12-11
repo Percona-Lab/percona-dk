@@ -197,7 +197,7 @@ The installer lets you choose which stacks to index. All repos are public Percon
 | **Kubernetes Operators** | `percona/k8spsmdb-docs` | Operator for MongoDB |
 | **Kubernetes Operators** | `percona/k8spg-docs` | Operator for PostgreSQL |
 | **OpenEverest** | `openeverest/everest-doc` | OpenEverest DBaaS Platform |
-| **Tools and PMM** | `percona/pmm-doc` | Percona Monitoring and Management |
+| **Tools and PMM** | `percona/pmm` | Percona Monitoring and Management (PMM 3) |
 | **Tools and PMM** | `percona/pmm_dump_docs` | PMM Dump |
 | **Tools and PMM** | `percona/proxysql-admin-tool-doc` | ProxySQL Admin Tool |
 | **Tools and PMM** | `percona/percona-toolkit` | Percona Toolkit (RST docs) |
