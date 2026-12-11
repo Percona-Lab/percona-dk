@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 
 from percona_dk import models
 from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk.mkdocs_text import MkdocsContext, load_context, render_text
 
 # Find .env relative to repo root so CLI commands work regardless of cwd.
 _pkg_dir = Path(__file__).resolve().parent.parent.parent
@@ -497,16 +498,25 @@ def _find_doc_files(repo_path: Path, doc_root: str = "") -> list[Path]:
     return sorted(set(files))
 
 
+def _read_doc_text(doc_file: Path, ctx: MkdocsContext | None) -> str:
+    """Read a doc file; Markdown goes through the mkdocs renderer."""
+    text = doc_file.read_text(encoding="utf-8", errors="replace")
+    if doc_file.suffix == ".md":
+        return render_text(text, ctx)
+    return text
+
+
 def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) -> list[dict]:
     """Walk all doc files (.md, .rst) in a repo and return chunks."""
     all_chunks: list[dict] = []
     doc_files = _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, ""))
+    ctx = load_context(repo_path)
     log.info("Found %d doc files in %s%s", len(doc_files), repo_slug, f"@{version}" if version else "")
     for doc_file in doc_files:
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue
-        text = doc_file.read_text(encoding="utf-8", errors="replace")
+        text = _read_doc_text(doc_file, ctx)
         if doc_file.suffix == ".rst":
             chunks = chunk_rst(text, repo_slug, rel_path, version)
         else:
@@ -519,11 +529,22 @@ def collect_chunks(repo_slug: str, repo_path: Path, version: str | None = None) 
 def _scan_file_hashes(repo_slug: str, repo_path: Path) -> dict[str, str]:
     """Return {rel_path: sha256} for all tracked doc files in the repo."""
     hashes = {}
+    ctx = load_context(repo_path)
     for doc_file in _find_doc_files(repo_path, _DOC_ROOTS.get(repo_slug, "")):
         rel_path = str(doc_file.relative_to(repo_path))
         if any(part.startswith(".") for part in Path(rel_path).parts):
             continue
-        hashes[rel_path] = hashlib.sha256(doc_file.read_bytes()).hexdigest()
+        raw = doc_file.read_bytes()
+        digest = hashlib.sha256(raw)
+        if doc_file.suffix == ".md" and ctx is not None:
+            # Hash what is indexed, so a changed snippet or variable re-embeds
+            # the pages that use it. Pages the renderer leaves alone keep the
+            # plain content hash.
+            decoded = raw.decode("utf-8", errors="replace")
+            rendered = render_text(decoded, ctx)
+            if rendered != decoded:
+                digest = hashlib.sha256(rendered.encode("utf-8"))
+        hashes[rel_path] = digest.hexdigest()
     return hashes
 
 
@@ -847,10 +868,11 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
 
             # Re-chunk and upsert changed files
             chunks: list[dict] = []
+            ctx = load_context(repo_path)
             for file_path in changed:
                 full_path = repo_path / file_path
                 if full_path.exists():
-                    text = full_path.read_text(encoding="utf-8", errors="replace")
+                    text = _read_doc_text(full_path, ctx)
                     if full_path.suffix == ".rst":
                         chunks.extend(chunk_rst(text, repo_slug, file_path, branch))
                     else:
