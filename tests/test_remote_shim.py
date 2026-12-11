@@ -71,7 +71,8 @@ def test_shim_tools_match_mcp_server():
     """Same tool names and input schemas; get_percona_doc and give_feedback
     also share their descriptions."""
     local, shim = list_tools(mcp_server.mcp), list_tools(mcp_remote_shim.mcp)
-    assert set(shim) == set(local) == {"search_percona_docs", "get_percona_doc", "give_feedback"}
+    assert set(shim) == set(local) == {
+        "search_percona_docs", "get_percona_doc", "give_feedback", "list_versions"}
     for name in local:
         assert shim[name].inputSchema == local[name].inputSchema, name
     for name in ("get_percona_doc", "give_feedback"):

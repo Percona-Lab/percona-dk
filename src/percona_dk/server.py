@@ -14,11 +14,12 @@ from pathlib import Path
 import chromadb
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
+from fastapi import Path as PathParam
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk import models
+from percona_dk import lifecycle, models
 from percona_dk.retrieval import NO_DOCS_NOTE, Source, search as run_search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
@@ -116,6 +117,20 @@ def _warmup() -> None:
 
 
 _repo_versions_cache: dict[str, list[str]] | None = None
+_indexed_repos_cache: set[str] | None = None
+
+
+def _get_indexed_repos() -> set[str]:
+    """Repos with any chunks (incl. unversioned ones that _get_repo_versions
+    omits). Cached on success; empty (not cached) on failure."""
+    global _indexed_repos_cache
+    if _indexed_repos_cache is None:
+        try:
+            _indexed_repos_cache = lifecycle.repos_with_chunks(_get_collection())
+        except Exception:
+            log.warning("Failed to list indexed repos", exc_info=True)
+            return set()
+    return _indexed_repos_cache
 
 
 def _get_repo_versions() -> dict[str, list[str]]:
@@ -508,6 +523,18 @@ def main():
     print_version_notice()
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
+
+@app.get("/versions/{product}")
+def versions(product: str = PathParam(max_length=100)):
+    """Versions of a product (latest/supported/EOL) and whether each is indexed."""
+    from percona_dk.ingest import _REPO_URL_MAP
+    result = lifecycle.lookup(
+        product, lifecycle.lifecycle_path(CHROMA_DIR), _get_repo_versions(), _REPO_URL_MAP,
+        _get_indexed_repos())
+    if result.get("error"):
+        raise HTTPException(status_code=404, detail=lifecycle.render_markdown(result))
+    return result
 
 
 @app.get("/stats")

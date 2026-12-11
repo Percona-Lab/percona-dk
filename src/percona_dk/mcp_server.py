@@ -19,7 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk import models
+from percona_dk import lifecycle, models
 from percona_dk.retrieval import Source, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
@@ -204,6 +204,20 @@ def _warmup() -> None:
 
 
 _repo_versions_cache: dict[str, list[str]] | None = None
+_indexed_repos_cache: set[str] | None = None
+
+
+def _get_indexed_repos() -> set[str]:
+    """Repos with any chunks (incl. unversioned ones that _get_repo_versions
+    omits). Cached on success; empty (not cached) on failure."""
+    global _indexed_repos_cache
+    if _indexed_repos_cache is None:
+        try:
+            _indexed_repos_cache = lifecycle.repos_with_chunks(_get_collection())
+        except Exception:
+            log.warning("Failed to list indexed repos", exc_info=True)
+            return set()
+    return _indexed_repos_cache
 
 
 def _resolve_repo_dirs(repo: str) -> list:
@@ -541,6 +555,29 @@ def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, st
         return None, "Error: Invalid path."
 
     return file_path.read_text(encoding="utf-8", errors="replace"), None
+
+
+@mcp.tool()
+def list_versions(product: str) -> str:
+    """List a Percona product's versions (latest, supported or EOL, from
+    docs.percona.com) and whether this server has each one indexed.
+
+    Use it before answering a version-specific question, to see which
+    versions exist and which you can search with the `version` filter.
+
+    Args:
+        product: Repo slug, short name or product name, e.g.
+            "percona-server", "psmysql-docs", "pxb", "percona/pxb-docs".
+            An unknown product returns the list of known products.
+
+    Returns:
+        A Markdown table: Version | Status | Indexed in DK.
+    """
+    from percona_dk.ingest import _REPO_URL_MAP
+    result = lifecycle.lookup(
+        product, lifecycle.lifecycle_path(CHROMA_DIR), _get_repo_versions(), _REPO_URL_MAP,
+        _get_indexed_repos())
+    return lifecycle.render_markdown(result)
 
 
 @mcp.tool()

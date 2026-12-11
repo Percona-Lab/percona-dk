@@ -892,6 +892,11 @@ def ingest(repos: list[tuple[str, str | None]] | list[str] | None = None) -> dic
     except Exception:
         log.exception("Community ingestion failed (continuing)")
 
+    # Version lifecycle (latest/supported/EOL); never fails the ingest.
+    from percona_dk import lifecycle
+    lifecycle.update_lifecycle(
+        lifecycle.lifecycle_path(CHROMA_DIR), [slug for slug, _ in repo_specs], _REPO_URL_MAP)
+
     # Write timestamp marker for auto-refresh checks
     marker = DATA_DIR / ".last_ingest"
     marker.write_text(str(__import__("time").time()))

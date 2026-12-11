@@ -51,6 +51,7 @@ from __future__ import annotations
 import logging
 import os
 from typing import Literal
+from urllib.parse import quote
 
 import requests
 from fastmcp import FastMCP
@@ -345,6 +346,26 @@ def get_percona_doc(
         # Backend predates paging and sent the whole page; page it here.
         return paginate(content, max_chars=max_chars, offset=offset)
     return content
+
+
+@mcp.tool()
+def list_versions(product: str) -> str:
+    """List a Percona product's versions (latest, supported or EOL, from
+    docs.percona.com) and whether the Percona DK server has each one indexed.
+
+    Args:
+        product: Repo slug, short name or product name, e.g.
+            "percona-server", "psmysql-docs", "pxb", "percona/pxb-docs".
+            An unknown product returns the list of known products.
+
+    Returns:
+        A Markdown table: Version | Status | Indexed in DK.
+    """
+    data, error = _call_backend("GET", f"/versions/{quote(product.strip(), safe='')}")
+    if error:
+        return error
+    from percona_dk.lifecycle import render_markdown
+    return render_markdown(data)
 
 
 @mcp.tool()
