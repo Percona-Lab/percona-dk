@@ -142,3 +142,43 @@ def test_demotion_keeps_distance(monkeypatch):
     rn, howto = out["docs/ReleaseNotes/RN1.0.0.md"], out["docs/backups-ondemand.md"]
     assert rn.distance == pytest.approx(howto.distance)
     assert rn.rank_score < howto.rank_score
+
+
+@pytest.mark.parametrize("query,path,expected", [
+    ("What was fixed in Percona Server 8.4.11-12?",
+     "docs/release-notes/8.4.11-12.md", True),
+    ("What was fixed in Percona Server 8.4.11-12?",
+     "docs/release-notes-ps-8.4.11-12.md", True),
+    ("What was fixed in Percona Server 8.4.11-12?",
+     "docs/release-notes/8.4.11-11.md", False),
+    ("Percona Server 8.4.11-1 release notes",
+     "docs/release-notes/8.4.11-12.md", False),
+    ("operator 1.20.0 changes",
+     "docs/ReleaseNotes/Kubernetes-Operator-for-PXC-RN1.20.0.md", True),
+    ("operator 1.20.0 changes",
+     "docs/ReleaseNotes/Kubernetes-Operator-for-PXC-RN1.20.01.md", False),
+    ("what's new in XtraBackup 8.4.0-8", "docs/backup-8.4.0-8.md", False),
+    ("release notes", "docs/release-notes/8.4.11-12.md", False),
+])
+def test_names_release_version(query, path, expected):
+    meta = {"source_repo": "percona/x", "file_path": path}
+    assert retrieval.is_release_of_query_version(meta, query) is expected
+
+
+def test_exact_version_release_notes_rank_first(monkeypatch):
+    monkeypatch.setenv("HYBRID", "false")
+    text = "percona server bug fixes release"
+    rows = [
+        ("docs/release-notes/8.4.11-11.md", text, "percona/psmysql-docs", ""),
+        ("docs/release-notes/8.4.10-10.md", text, "percona/psmysql-docs", ""),
+        ("docs/release-notes/8.4.11-12.md", text + " zz", "percona/psmysql-docs", ""),
+    ]
+    col = _make(rows)
+    out = ids(search(col, "Percona Server 8.4.11-12 release notes bug fixes",
+                     3, None, "docs", KNOWN))
+    assert out[0] == "docs/release-notes/8.4.11-12.md"
+    # precondition: without the adjustment it is not first
+    monkeypatch.setenv("RELEASE_NOTES_PENALTY", "0")
+    plain = ids(search(col, "Percona Server 8.4.11-12 release notes bug fixes",
+                       3, None, "docs", KNOWN))
+    assert plain[0] != "docs/release-notes/8.4.11-12.md"

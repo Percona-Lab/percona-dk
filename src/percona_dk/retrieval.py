@@ -62,6 +62,9 @@ _RN_QUERY = re.compile(
     re.I,
 )
 
+# A specific version in a query: 8.4.11-12, 1.20.0, 8.4.0-8.
+_VERSION_RE = re.compile(r"(?<![\w.])\d+\.\d+\.\d+(?:-\d+)?(?![\w.-]*\d)")
+
 _penalty_warned = False
 _rn_penalty_warned = False
 _rrf_weight_warned = False
@@ -169,19 +172,38 @@ def wants_release_notes(query: str) -> bool:
     return _RN_QUERY.search(query) is not None
 
 
-def demote_release_notes(cands: list[Candidate],
+def is_release_of_query_version(meta: dict, query: str) -> bool:
+    """True for a release-notes page whose path names a version the query
+    asks about (x.y.z or x.y.z-n, matched whole: 8.4.11-1 is not
+    8.4.11-12)."""
+    if not is_release_notes(meta):
+        return False
+    path = meta.get("file_path") or meta.get("page_url") or ""
+    for version in _VERSION_RE.findall(query):
+        pattern = rf"(?<![\d.]){re.escape(version)}(?![\d]|[.-]\d)"
+        if re.search(pattern, path):
+            return True
+    return False
+
+
+def adjust_release_notes(cands: list[Candidate],
                          query: str) -> list[Candidate]:
-    """New list with release-notes candidates' rank_score scaled by
-    (1 - RELEASE_NOTES_PENALTY), re-sorted; unchanged for release queries.
-    Works for both cosine (dense) and RRF (hybrid) rank scores."""
+    """New list, re-sorted, with release-notes rank scores adjusted by
+    RELEASE_NOTES_PENALTY (p). Queries not about releases: release-notes
+    pages score (1 - p) times. Release queries naming an x.y.z version:
+    release notes of that version score 1 / (1 - p) times, so they beat
+    the notes of neighbouring versions. Works for both cosine (dense) and
+    RRF (hybrid) rank scores."""
     penalty = release_notes_penalty()
-    if penalty == 0 or wants_release_notes(query):
+    if penalty == 0 or not cands:
         return cands
-    out = [
-        replace(c, rank_score=c.rank_score * (1 - penalty))
-        if is_release_notes(c.meta) else c
-        for c in cands
-    ]
+    if wants_release_notes(query):
+        factor, hit = 1 / (1 - penalty) if penalty < 1 else 1.0, (
+            lambda c: is_release_of_query_version(c.meta, query))
+    else:
+        factor, hit = 1 - penalty, (lambda c: is_release_notes(c.meta))
+    out = [replace(c, rank_score=c.rank_score * factor) if hit(c) else c
+           for c in cands]
     out.sort(key=lambda c: c.rank_score, reverse=True)
     return out
 
@@ -459,7 +481,7 @@ def search(
         found = [c for cands in dense for c in cands]
         if len(dense) > 1:
             found.sort(key=lambda c: c.rank_score, reverse=True)
-    return _finish(demote_release_notes(found, query), query, top_k)
+    return _finish(adjust_release_notes(found, query), query, top_k)
 
 
 def _finish(found: list[Candidate], query: str,
