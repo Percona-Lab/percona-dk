@@ -9,6 +9,7 @@ never run through it, since they legitimately contain install commands.
 from __future__ import annotations
 
 import re
+from urllib.parse import urlsplit
 
 from percona_dk.retrieval import COMMUNITY_SOURCES
 
@@ -48,18 +49,32 @@ _PIPE_TO_SHELL = re.compile(
     re.IGNORECASE,
 )
 _URL = re.compile(r"https?://[^\s'\"|]+", re.IGNORECASE)
-_PERCONA_URL = re.compile(
-    r"https?://(?:(?:[\w-]+\.)*percona\.com|github\.com/percona[\w.-]*"
-    r"|raw\.githubusercontent\.com/percona[\w.-]*)(?=[/:?#]|$)",
-    re.IGNORECASE,
-)
+_PERCONA_ORGS = {"percona", "percona-lab"}
+
+
+def _is_percona_url(url: str) -> bool:
+    """True for URLs on a Percona-owned host; anything odd is not exempt."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        if parts.username is not None or parts.password is not None or not host:
+            return False
+        parts.port  # noqa: B018 - raises ValueError on a malformed port
+    except ValueError:
+        return False
+    if host == "percona.com" or host.endswith(".percona.com"):
+        return True
+    if host in ("github.com", "raw.githubusercontent.com"):
+        first = parts.path.lstrip("/").split("/", 1)[0].lower()
+        return first in _PERCONA_ORGS
+    return False
 
 
 def _has_pipe_to_shell(text: str) -> bool:
     """curl/wget piped to a shell, unless every fetched URL is Percona-owned."""
     for m in _PIPE_TO_SHELL.finditer(text):
         urls = _URL.findall(m.group(1))
-        if not urls or not all(_PERCONA_URL.match(u) for u in urls):
+        if not urls or not all(_is_percona_url(u) for u in urls):
             return True
     return False
 
