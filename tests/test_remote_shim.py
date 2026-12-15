@@ -247,7 +247,8 @@ def test_rest_document_paging(corpus):  # noqa: F811
     assert second["offset"] == int(m.group(1))
     assert second["content"].startswith(f"[Continued from character {m.group(1)} ")
 
-    assert client.get(path, params={"max_chars": 1_000_000}).json()["content"] == BIG_PAGE
+    big = client.get(path, params={"max_chars": 1_000_000}).json()["content"]
+    assert big.startswith(BIG_PAGE[:40000 - 100]) and "[Truncated:" in big  # capped
     past = client.get(path, params={"offset": len(BIG_PAGE)})
     assert past.status_code == 400
     assert past.json()["detail"].startswith(f"offset {len(BIG_PAGE)} is past the end")

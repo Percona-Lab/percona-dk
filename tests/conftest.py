@@ -12,7 +12,7 @@
 
 import pytest
 
-from percona_dk import community, ingest, mcp_server, models, retrieval, server
+from percona_dk import community, ingest, limits, mcp_server, models, retrieval, server
 
 REAL_INDEX_TESTS = {"test_api.py", "test_verify_ingestion.py"}
 
@@ -38,6 +38,7 @@ def _isolate(request, tmp_path_factory, monkeypatch):
     for flag in ("_penalty_warned", "_rrf_weight_warned",
                  "_lexical_missing_warned", "_hybrid_warned"):
         monkeypatch.setattr(retrieval, flag, False)
+    monkeypatch.setattr(limits, "_pool", None)
     monkeypatch.setattr(models, "_reranker_model", None)
     monkeypatch.setattr(models, "_reranker_retry_at", 0.0)
     monkeypatch.setattr(ingest, "_lexical_suspended", False)

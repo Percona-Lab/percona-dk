@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse
 
 from percona_dk.privacy import redacted_headers, truncate_ip, client_ip
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk import lifecycle, models
+from percona_dk import lifecycle, limits, models
 from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
@@ -444,11 +444,18 @@ def search_percona_docs(
                  The version filter applies to docs; community content
                  is not versioned.
     """
-    top_k = max(1, min(top_k, 20))
+    if len(query) > limits.MAX_QUERY_CHARS:
+        return f"Error: query is longer than {limits.MAX_QUERY_CHARS} characters."
+    top_k = max(1, min(top_k, limits.MAX_TOP_K))
     collection = _get_collection()
     known = {v for vs in _get_repo_versions().values() for v in vs}
-    cands = search(collection, query, top_k, version, source, known,
-                   lexical=_get_lexical())
+    try:
+        cands = limits.pool().run(search, collection, query, top_k, version,
+                                  source, known, lexical=_get_lexical())
+    except limits.Busy:
+        return "Error: server busy, retry in a few seconds."
+    except limits.SearchTimeout:
+        return "Error: search timed out."
     log.info("search len=%d results=%d", len(query), len(cands))
     return format_search_markdown(
         query, to_chroma_shape(cands), version, _get_repo_versions,
@@ -531,6 +538,7 @@ def get_percona_doc(
     content, error = _read_doc(repo, path, version)
     if error:
         return error
+    max_chars = max(1, min(max_chars, limits.MAX_DOC_CHARS))
     return paginate(content, max_chars=max_chars, offset=offset)
 
 

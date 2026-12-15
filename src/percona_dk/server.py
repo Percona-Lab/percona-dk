@@ -19,7 +19,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk import lifecycle, models
+from percona_dk import lifecycle, limits, models
 from percona_dk.retrieval import (
     Source,
     no_docs_note,
@@ -179,8 +179,8 @@ def _on_startup() -> None:
 # ---------------------------------------------------------------------------
 
 class SearchRequest(BaseModel):
-    query: str
-    top_k: int = Field(default=5, ge=1, le=50)
+    query: str = Field(max_length=limits.MAX_QUERY_CHARS)
+    top_k: int = Field(default=5, ge=1, le=limits.MAX_TOP_K)
     version: str | None = Field(
         default=None,
         description=(
@@ -244,12 +244,25 @@ def _known_versions() -> set[str]:
     return {v for vs in _get_repo_versions().values() for v in vs}
 
 
+def _pooled_search(*args, **kwargs):
+    """run_search on the bounded pool; busy -> 429, timeout -> 504."""
+    try:
+        return limits.pool().run(run_search, *args, **kwargs)
+    except limits.Busy:
+        raise HTTPException(
+            status_code=429, detail="Server busy, retry shortly.",
+            headers={"Retry-After": "2"},
+        ) from None
+    except limits.SearchTimeout:
+        raise HTTPException(status_code=504, detail="Search timed out.") from None
+
+
 @app.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest):
     """Semantic search over Percona documentation. Returns top-k ranked chunks."""
     collection = _get_collection()
 
-    cands = run_search(
+    cands = _pooled_search(
         collection, req.query, req.top_k, req.version, req.source,
         _known_versions(), lexical=_get_lexical(),
     )
@@ -316,7 +329,7 @@ def search(req: SearchRequest):
 
 @app.get("/search", response_class=PlainTextResponse)
 def search_get(
-    q: str = Query(..., min_length=1, description="Search query"),
+    q: str = Query(..., min_length=1, max_length=limits.MAX_QUERY_CHARS, description="Search query"),
     version: str | None = Query(
         default=None,
         description="Optional version filter (e.g. '8.0', '8.4', '7.0'), as for POST /search.",
@@ -337,10 +350,10 @@ def search_get(
 
         GET /search?q=pxc+bootstrap+first+node&version=8.4&top_k=5
     """
-    top_k = max(1, min(top_k, 20))
+    top_k = max(1, min(top_k, limits.MAX_TOP_K))
     known = _known_versions()
-    cands = run_search(_get_collection(), q, top_k, version, source, known,
-                       lexical=_get_lexical())
+    cands = _pooled_search(_get_collection(), q, top_k, version, source, known,
+                           lexical=_get_lexical())
     log.info("search len=%d results=%d", len(q), len(cands))
     body = format_search_markdown(
         q, to_chroma_shape(cands), version, _get_repo_versions,
@@ -437,6 +450,7 @@ def get_document(
 
 def _document_page(repo: str, path: str, version: str | None, max_chars: int, offset: int) -> dict:
     """Read one doc file and return one page of it as the /document JSON body."""
+    max_chars = max(1, min(max_chars, limits.MAX_DOC_CHARS))
     candidates = _resolve_repo_dirs(repo)
     if not candidates:
         raise HTTPException(status_code=404, detail=f"Repo '{repo}' not found in ingested repos")

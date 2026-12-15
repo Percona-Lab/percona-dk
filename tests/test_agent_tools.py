@@ -225,9 +225,11 @@ def test_get_doc_paginates_large_page_by_default(corpus):
     nxt = call_tool("get_percona_doc", url=TOOLKIT, offset=int(m.group(1)))
     assert nxt.startswith(f"[Continued from character {m.group(1)} of {len(BIG_PAGE)}.]")
 
-    whole = call_tool("get_percona_doc", repo="percona-toolkit",
-                      path="docs/pt-online-schema-change.md", max_chars=1_000_000)
-    assert whole == BIG_PAGE
+    # max_chars is capped at MAX_DOC_CHARS, so a huge request is still paged.
+    big = call_tool("get_percona_doc", repo="percona-toolkit",
+                    path="docs/pt-online-schema-change.md", max_chars=1_000_000)
+    assert big.startswith(BIG_PAGE[:40000 - 100])
+    assert "[Truncated:" in big
 
 
 # ---------------------------------------------------------------------------
