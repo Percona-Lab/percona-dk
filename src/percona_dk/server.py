@@ -277,7 +277,7 @@ def search(req: SearchRequest):
                 )
             )
 
-    log.info("Search: %r → %d results", req.query[:80], len(items))
+    log.info("search len=%d results=%d", len(req.query), len(items))
 
     # If results span multiple versions of any repo and the caller didn't
     # already pass `version`, attach a hint listing the indexed versions
@@ -341,7 +341,7 @@ def search_get(
     known = _known_versions()
     cands = run_search(_get_collection(), q, top_k, version, source, known,
                        lexical=_get_lexical())
-    log.info("GET search: %r → %d results", q[:80], len(cands))
+    log.info("search len=%d results=%d", len(q), len(cands))
     body = format_search_markdown(
         q, to_chroma_shape(cands), version, _get_repo_versions,
         note=no_docs_note(version, source, known, [c.meta for c in cands]),

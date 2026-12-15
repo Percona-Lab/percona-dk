@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from percona_dk.privacy import redacted_headers, truncate_ip, client_ip
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, models
 from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
@@ -308,13 +309,17 @@ class _HeaderLogMiddleware:
                         for k, v in scope.get("headers", [])
                     }
                     client = scope.get("client")
+                    ip = client_ip(
+                        {k.lower(): v for k, v in headers.items()},
+                        client[0] if client else None,
+                    )
                     log.info(
                         "MCP headers: %s",
                         json.dumps({
                             "path": path,
                             "method": scope.get("method"),
-                            "client": f"{client[0]}:{client[1]}" if client else None,
-                            "headers": headers,
+                            "client": truncate_ip(ip) if ip else None,
+                            "headers": redacted_headers(headers),
                         }),
                     )
         except Exception:
@@ -444,7 +449,7 @@ def search_percona_docs(
     known = {v for vs in _get_repo_versions().values() for v in vs}
     cands = search(collection, query, top_k, version, source, known,
                    lexical=_get_lexical())
-    log.info("MCP search: %r → %d results", query[:80], len(cands))
+    log.info("search len=%d results=%d", len(query), len(cands))
     return format_search_markdown(
         query, to_chroma_shape(cands), version, _get_repo_versions,
         note=no_docs_note(version, source, known, [c.meta for c in cands]),
