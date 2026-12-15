@@ -62,14 +62,57 @@ def test_retry_after_is_seconds_to_oldest_expiry_rounded_up():
     assert rl.retry_after("unknown") == 1
 
 
-def test_idle_keys_evicted_past_10k():
+def test_lru_bounded_and_evicts_oldest():
+    rl = ratelimit.RateLimiter(1, 60, clock=FakeClock())
+    for i in range(ratelimit.MAX_KEYS + 50):
+        rl.allow(f"k{i}")
+    assert len(rl._hits) == ratelimit.MAX_KEYS
+    assert "k0" not in rl._hits and "k49" not in rl._hits
+    assert f"k{ratelimit.MAX_KEYS + 49}" in rl._hits
+
+
+def test_recently_used_key_survives_eviction():
+    rl = ratelimit.RateLimiter(5, 60, clock=FakeClock())
+    rl.allow("keep")
+    for i in range(ratelimit.MAX_KEYS + 50):
+        rl.allow(f"k{i}")
+        rl.allow("keep")
+    assert "keep" in rl._hits
+
+
+def test_churn_is_linear():
+    import time as _t
+    rl = ratelimit.RateLimiter(1, 60, clock=FakeClock())
+    start = _t.perf_counter()
+    for i in range(20_000):
+        rl.allow(f"k{i}")
+    assert _t.perf_counter() - start < 2.0
+
+
+def test_allow_all_needs_room_on_every_key_and_records_none_on_refusal():
+    clock = FakeClock()
+    rl = ratelimit.RateLimiter(2, 60, clock=clock)
+    rl.allow("ip")
+    rl.allow("ip")
+    assert rl.allow_all(["ip", "s1"]) is False
+    assert "s1" not in rl._hits  # nothing recorded on refusal
+    assert rl.allow_all(["ip2", "s1"]) is True
+    assert len(rl._hits["ip2"]) == len(rl._hits["s1"]) == 1
+
+
+def test_retry_after_all_is_max_over_keys():
     clock = FakeClock()
     rl = ratelimit.RateLimiter(1, 60, clock=clock)
-    for i in range(ratelimit.MAX_KEYS + 1):
-        rl.allow(f"k{i}")
-    clock.now += 121  # idle for more than 2 windows
-    rl.allow("fresh")
-    assert len(rl._hits) == 1
+    rl.allow("a")
+    clock.now += 20
+    rl.allow("b")
+    assert rl.retry_after_all(["a", "b"]) == 60
+    assert rl.retry_after_all(["a"]) == 40
+
+
+def test_allow_all_local_unlimited():
+    rl = ratelimit.RateLimiter(1, 60, clock=FakeClock())
+    assert all(rl.allow_all(["local"]) for _ in range(5))
 
 
 def test_search_limiter_env(monkeypatch):
@@ -115,6 +158,37 @@ class _PoolAfterTwo:
 def _as_remote(monkeypatch, ip="203.0.113.7"):
     monkeypatch.setattr(
         mcp_server, "request_context", lambda: ({"x-forwarded-for": ip}, "10.0.0.1"))
+
+
+def call_tools_per_session(*calls) -> list[str]:
+    """Each call in its own MCP session (distinct session ids)."""
+    return [call_tools(c)[0] for c in calls]
+
+
+def test_new_sessions_from_same_ip_share_budget(monkeypatch):
+    _as_remote(monkeypatch)
+    call = ("give_feedback", {"message": "m", "category": "other"})
+    outs = call_tools_per_session(*[call] * 6)
+    assert all(o.startswith("Thanks") for o in outs[:5])
+    assert outs[5] == "Error: rate limit reached, retry later."
+
+
+@pytest.mark.usefixtures("corpus")
+def test_search_budget_shared_across_sessions_same_ip(monkeypatch):
+    monkeypatch.setenv("DK_CLIENT_RATE_PER_MIN", "3")
+    _as_remote(monkeypatch)
+    call = ("get_percona_doc", {"repo": "nope", "path": "x.md"})
+    outs = call_tools_per_session(*[call] * 4)
+    assert all(o.startswith("Error: Repo") for o in outs[:3])
+    assert outs[3] == "Error: rate limit reached, retry later."
+
+
+def test_different_ips_with_different_sessions_independent(monkeypatch):
+    call = ("give_feedback", {"message": "m", "category": "other"})
+    _as_remote(monkeypatch, "203.0.113.7")
+    assert all(o.startswith("Thanks") for o in call_tools_per_session(*[call] * 5))
+    _as_remote(monkeypatch, "203.0.113.8")
+    assert call_tools_per_session(call)[0].startswith("Thanks")
 
 
 def test_mcp_feedback_sixth_in_hour_refused(monkeypatch, tmp_path):

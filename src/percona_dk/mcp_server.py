@@ -19,7 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from percona_dk.privacy import (
-    client_ip, client_key, redacted_headers, request_context, truncate_ip,
+    client_ip, client_keys, redacted_headers, request_context, truncate_ip,
 )
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, limits, models, ratelimit
@@ -345,8 +345,8 @@ async def health(_request: Request) -> JSONResponse:
     })
 
 
-def _client_key(ctx: Context) -> str:
-    """Rate-limit key of the calling client; "local" outside an HTTP request."""
+def _client_keys(ctx: Context) -> list[str]:
+    """Rate-limit keys (IP and session) of the caller; ["local"] outside HTTP."""
     headers, peer = request_context()
     session_id = None
     if headers is not None:
@@ -354,7 +354,7 @@ def _client_key(ctx: Context) -> str:
             session_id = ctx.session_id
         except Exception:
             session_id = None
-    return client_key(headers, peer, session_id)
+    return client_keys(headers, peer, session_id)
 
 
 @mcp.tool()
@@ -459,7 +459,7 @@ def search_percona_docs(
                  The version filter applies to docs; community content
                  is not versioned.
     """
-    if not ratelimit.search_limiter().allow(_client_key(ctx)):
+    if not ratelimit.search_limiter().allow_all(_client_keys(ctx)):
         return ratelimit.RATE_LIMIT_MESSAGE
     if len(query) > limits.MAX_QUERY_CHARS:
         return f"Error: query is longer than {limits.MAX_QUERY_CHARS} characters."
@@ -537,7 +537,7 @@ def get_percona_doc(
         offset: Character offset to start from, for reading the next
               page of a truncated document (default 0).
     """
-    if not ratelimit.search_limiter().allow(_client_key(ctx)):
+    if not ratelimit.search_limiter().allow_all(_client_keys(ctx)):
         return ratelimit.RATE_LIMIT_MESSAGE
     if url:
         try:
@@ -666,7 +666,7 @@ def give_feedback(
         tool_name: Optional name of the percona-dk tool involved, e.g.
               "search_percona_docs".
     """
-    if not ratelimit.feedback_limiter().allow(_client_key(ctx)):
+    if not ratelimit.feedback_limiter().allow_all(_client_keys(ctx)):
         return ratelimit.RATE_LIMIT_MESSAGE
     try:
         entry = append_feedback(

@@ -10,7 +10,7 @@ import math
 import os
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 LOCAL_KEY = "local"
 MAX_KEYS = 10_000
@@ -24,45 +24,63 @@ RATE_LIMIT_MESSAGE = "Error: rate limit reached, retry later."
 
 
 class RateLimiter:
-    """At most `limit` allowed calls per key within any `window_s` seconds."""
+    """At most `limit` allowed calls per key within any `window_s` seconds.
+
+    Keys live in an LRU of at most MAX_KEYS entries; the least recently used
+    key is dropped when a new one would exceed that.
+    """
 
     def __init__(self, limit: int, window_s: float, clock=time.monotonic) -> None:
         self.limit = limit
         self.window_s = window_s
         self._clock = clock
         self._lock = threading.Lock()
-        self._hits: dict[str, deque[float]] = {}
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
 
     def allow(self, key: str) -> bool:
-        """Record a call and return True, or return False (nothing recorded)."""
-        if key == LOCAL_KEY:
+        return self.allow_all([key])
+
+    def allow_all(self, keys: list[str]) -> bool:
+        """True and one hit recorded on every key if all have room; else False, nothing recorded."""
+        if LOCAL_KEY in keys:
             return True
         with self._lock:
             now = self._clock()
-            if len(self._hits) > MAX_KEYS:
-                self._evict_idle(now)
-            hits = self._hits.setdefault(key, deque())
-            while hits and now - hits[0] >= self.window_s:
-                hits.popleft()
-            if len(hits) >= self.limit:
+            if any(len(self._window(k, now)) >= self.limit for k in keys):
                 return False
-            hits.append(now)
+            for k in keys:
+                hits = self._hits.get(k)
+                if hits is None:
+                    if len(self._hits) >= MAX_KEYS:
+                        self._hits.popitem(last=False)
+                    hits = self._hits[k] = deque()
+                hits.append(now)
+                self._hits.move_to_end(k)
             return True
 
     def retry_after(self, key: str) -> int:
-        """Seconds until the oldest call in the window expires (>= 1)."""
-        with self._lock:
-            hits = self._hits.get(key)
-            if not hits:
-                return 1
-            remaining = hits[0] + self.window_s - self._clock()
-            return max(1, math.ceil(remaining))
+        return self.retry_after_all([key])
 
-    def _evict_idle(self, now: float) -> None:
-        idle = 2 * self.window_s
-        stale = [k for k, h in self._hits.items() if not h or now - h[-1] > idle]
-        for k in stale:
-            del self._hits[k]
+    def retry_after_all(self, keys: list[str]) -> int:
+        """Seconds until every key has room again (>= 1): the max over keys."""
+        with self._lock:
+            now = self._clock()
+            waits = []
+            for k in keys:
+                hits = self._window(k, now)
+                if len(hits) >= self.limit:
+                    waits.append(math.ceil(hits[0] + self.window_s - now))
+            return max([1, *waits])
+
+    def _window(self, key: str, now: float) -> deque[float]:
+        """The key's hits within the window (empty if unknown); refreshes its LRU slot."""
+        hits = self._hits.get(key)
+        if hits is None:
+            return deque()
+        while hits and now - hits[0] >= self.window_s:
+            hits.popleft()
+        self._hits.move_to_end(key)
+        return hits
 
 
 _search: RateLimiter | None = None

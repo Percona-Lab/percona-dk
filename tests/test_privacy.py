@@ -157,3 +157,15 @@ def test_rest_server_disables_access_log(monkeypatch):
     monkeypatch.setattr(version_check, "print_version_notice", lambda: None)
     server.main()
     assert calls[0]["access_log"] is False
+
+
+def test_client_keys():
+    from percona_dk.privacy import client_key, client_keys
+    assert client_keys(None, "1.2.3.4", "sess") == ["local"]
+    h = {"x-forwarded-for": "203.0.113.7"}
+    ip_only = client_keys(h, None, None)
+    assert len(ip_only) == 1 and ip_only[0].startswith("ip:")
+    both = client_keys(h, None, "sess")
+    assert both == [ip_only[0], "s:sess"]
+    assert client_key(h, None, "sess") == "s:sess"  # unchanged
+    assert client_keys({}, None, None) == ["local"]

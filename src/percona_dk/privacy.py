@@ -94,6 +94,25 @@ def client_key(
     return "local"
 
 
+def client_keys(
+    headers: Mapping[str, str] | None, peer: str | None, session_id: str | None
+) -> list[str]:
+    """All rate-limit keys of a client: its hashed IP and, if any, its MCP session.
+
+    ["local"] when there is no HTTP request (or nothing identifies the client).
+    """
+    if headers is None:
+        return ["local"]
+    keys: list[str] = []
+    ip = client_ip(headers, peer)
+    if ip:
+        today = datetime.now(timezone.utc).date()
+        keys.append(f"ip:{daily_hash(ip, today, secret())}")
+    if session_id:
+        keys.append(f"s:{session_id}")
+    return keys or ["local"]
+
+
 def redacted_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {k.lower(): v for k, v in headers.items() if k.lower() in _KEPT_HEADERS}
 

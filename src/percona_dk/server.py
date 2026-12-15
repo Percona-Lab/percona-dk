@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, limits, models, ratelimit
-from percona_dk.privacy import client_key
+from percona_dk.privacy import client_keys
 from percona_dk.retrieval import (
     Source,
     no_docs_note,
@@ -262,11 +262,11 @@ def _enforce_rate_limit(request: Request, limiter: ratelimit.RateLimiter) -> Non
     """Raise 429 with Retry-After when this client is over its limit."""
     headers = {k.lower(): v for k, v in request.headers.items()}
     peer = request.client.host if request.client else None
-    key = client_key(headers, peer, None)
-    if not limiter.allow(key):
+    keys = client_keys(headers, peer, None)
+    if not limiter.allow_all(keys):
         raise HTTPException(
             status_code=429, detail="Rate limit reached, retry later.",
-            headers={"Retry-After": str(limiter.retry_after(key))},
+            headers={"Retry-After": str(limiter.retry_after_all(keys))},
         )
 
 
