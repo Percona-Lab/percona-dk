@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, models
+from percona_dk.safety import frame_result, sanitize_text
 from percona_dk.retrieval import (
     Source,
     no_docs_note,
@@ -267,7 +268,7 @@ def search(req: SearchRequest):
             score = round(1.0 - dist / 2.0, 4)
             items.append(
                 SearchResult(
-                    text=doc,
+                    text=frame_result(doc, meta["source_repo"]),
                     source_repo=meta["source_repo"],
                     version=meta.get("version") or None,
                     file_path=meta["file_path"],
@@ -472,7 +473,7 @@ def _document_page(repo: str, path: str, version: str | None, max_chars: int, of
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid path")
 
-    content = file_path.read_text(encoding="utf-8", errors="replace")
+    content = sanitize_text(file_path.read_text(encoding="utf-8", errors="replace"))
     if offset > 0 and offset >= len(content):
         raise HTTPException(
             status_code=400,

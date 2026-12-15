@@ -56,6 +56,7 @@ def format_search_markdown(
     is put first, also when there are no results.
     """
     from percona_dk.repo_registry import suggest_repos
+    from percona_dk.safety import frame_result
 
     prefix = f"{note}\n\n" if note else ""
     if not results["documents"] or not results["documents"][0]:
@@ -77,7 +78,7 @@ def format_search_markdown(
             f"{version_line}"
             f"**Section:** {meta['heading_hierarchy']}\n"
             f"**URL:** {meta['page_url']}\n\n"
-            f"{doc}\n"
+            f"{frame_result(doc, meta['source_repo'])}\n"
         )
 
     output = "\n---\n".join(output_parts)
