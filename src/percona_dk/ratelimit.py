@@ -13,7 +13,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 
-LOCAL_KEY = "local"
+from percona_dk.privacy import LOCAL_KEY
 MAX_KEYS = 10_000
 
 DEFAULT_SEARCH_PER_MIN = 120

@@ -545,8 +545,9 @@ def get_percona_doc(
     if url:
         try:
             resolved = resolve_page_url(_get_collection(), url)
-        except Exception:
-            log.warning("URL resolution failed (url len=%d)", len(url), exc_info=True)
+        except Exception as exc:
+            log.warning("URL resolution failed: %s (url len=%d)",
+                    type(exc).__name__, len(url))
             resolved = None
         if resolved is None:
             return (

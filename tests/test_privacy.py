@@ -288,3 +288,57 @@ def test_url_lookup_failure_logs_length_not_url(corpus, caplog, monkeypatch):  #
                      if not r.name.startswith("httpx"))
     assert "SECRETURL1" not in text
     assert text.count(f"len={len(url)}") >= 2
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.mark.parametrize("parent,child", [
+    ("", "lazyroot.new.logger"),          # handler on root
+    ("fastmcp", "fastmcp.lazy.new"),      # handler on the fastmcp logger
+])
+def test_redaction_covers_loggers_created_after_install(parent, child):
+    handler = _ListHandler()
+    owner = logging.getLogger(parent) if parent else logging.getLogger()
+    owner.addHandler(handler)
+    try:
+        privacy.install_tool_arg_redaction()
+        privacy.install_tool_arg_redaction()  # idempotent
+        assert handler.filters.count(privacy._redactor) == 1
+        lg = logging.getLogger(child)
+        lg.setLevel(logging.WARNING)
+        lg.warning("Invalid arguments for tool %r: %s", "t",
+                   [{"type": "string_type", "loc": ("query",), "input": "SECRETX"}])
+    finally:
+        owner.removeHandler(handler)
+    assert handler.messages
+    assert all("SECRETX" not in m for m in handler.messages)
+    assert "string_type at query" in handler.messages[-1]
+
+
+def test_url_lookup_error_text_and_traceback_not_logged(corpus, caplog, monkeypatch):  # noqa: F811
+    from percona_dk import mcp_server
+
+    url = "https://docs.percona.com/SECRETURL2/x.html"
+
+    def boom(*_a, **_k):
+        raise RuntimeError(f"cannot resolve {url}")
+
+    monkeypatch.setattr(mcp_server, "resolve_page_url", boom)
+    monkeypatch.setattr(server, "resolve_page_url", boom)
+    with caplog.at_level(logging.DEBUG):
+        call_tool("get_percona_doc", url=url)
+        TestClient(server.app).get("/document", params={"url": url})
+    ours = [r for r in caplog.records if not r.name.startswith("httpx")]
+    # The test client's own httpx logger echoes the URL; ignore only that.
+    text = "\n".join(caplog.handler.format(r) for r in ours)
+    assert "SECRETURL2" not in text
+    failed = [r for r in ours if "URL resolution failed" in r.getMessage()]
+    assert len(failed) == 2
+    assert all(r.exc_info is None and "RuntimeError" in r.getMessage() for r in failed)

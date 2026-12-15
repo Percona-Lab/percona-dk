@@ -340,9 +340,14 @@ These settings matter when the HTTP MCP server or the REST API is reachable by a
   set_real_ip_from <each Cloudflare IP range>;
   real_ip_header CF-Connecting-IP;
 
-  location / {
+  location /mcp {
       proxy_set_header CF-Connecting-IP $remote_addr;
       proxy_set_header X-Forwarded-For $remote_addr;
+      # Streamable HTTP keeps long-lived streamed responses open:
+      # no buffering, HTTP/1.1 to the upstream, and a long read timeout.
+      proxy_http_version 1.1;
+      proxy_buffering off;
+      proxy_read_timeout 3600s;
       proxy_pass http://127.0.0.1:8402;
   }
   ```

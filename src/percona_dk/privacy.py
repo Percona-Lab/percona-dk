@@ -191,8 +191,10 @@ class ToolArgRedactor(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.msg
-        if not (isinstance(msg, str) and msg.startswith(_INVALID_ARGS)):
+        if getattr(record, "dk_redacted", False) or not (
+                isinstance(msg, str) and msg.startswith(_INVALID_ARGS)):
             return True
+        record.dk_redacted = True  # logger and handler filters may both run
         args = record.args if isinstance(record.args, tuple) else ()
         if len(args) >= 1 and isinstance(args[0], str) and "%r" in msg:
             detail = args[1] if len(args) >= 2 else None
@@ -208,16 +210,19 @@ _redactor = ToolArgRedactor()
 
 
 def install_tool_arg_redaction() -> None:
-    """Add the redactor to the fastmcp logger and every fastmcp.* logger.
+    """Add the redactor to fastmcp loggers and to the fastmcp and root handlers.
 
     Logger filters apply only to records created on that logger, not to
-    records propagated from children, so each existing logger gets it.
-    Idempotent.
+    records propagated from children, so every existing fastmcp logger gets
+    it. Handler filters see every record a handler emits, so the handlers
+    on the `fastmcp` and root loggers get it too: that covers loggers created
+    later. Handlers added after this call are not covered. Idempotent.
     """
     names = ["fastmcp", "fastmcp.server.server"] + [
         n for n in list(logging.root.manager.loggerDict) if n.startswith("fastmcp.")
     ]
-    for name in names:
-        logger = logging.getLogger(name)
-        if _redactor not in logger.filters:
-            logger.addFilter(_redactor)
+    loggers = [logging.getLogger(n) for n in names]
+    handlers = logging.getLogger("fastmcp").handlers + logging.getLogger().handlers
+    for target in [*loggers, *handlers]:
+        if _redactor not in target.filters:
+            target.addFilter(_redactor)

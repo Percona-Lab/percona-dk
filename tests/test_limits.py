@@ -151,3 +151,47 @@ def test_health_not_guarded(monkeypatch):
     monkeypatch.setattr(limits, "pool", lambda: _FakePool(Busy()))
     assert TestClient(server.app).get("/health").status_code == 200
     assert TestClient(mcp_server.mcp.http_app()).get("/health").status_code == 200
+
+
+class _BoundaryFuture:
+    """A future whose timed wait expires just as the worker finishes."""
+
+    def __init__(self, value=None, exc=None) -> None:
+        self.value, self.exc = value, exc
+
+    def add_done_callback(self, fn) -> None:
+        fn(self)
+
+    def result(self, timeout=None):
+        if timeout is not None:
+            raise TimeoutError()  # the pool's own wait timed out
+        if self.exc is not None:
+            raise self.exc
+        return self.value
+
+    def done(self) -> bool:
+        return True
+
+    def exception(self, timeout=None):
+        return self.exc
+
+
+class _FakeExecutor:
+    def __init__(self, future) -> None:
+        self.future = future
+
+    def submit(self, fn, *args, **kwargs):
+        return self.future
+
+
+def test_pool_returns_value_when_worker_finishes_at_timeout_boundary():
+    pool = SearchPool(1, 5)
+    pool._executor = _FakeExecutor(_BoundaryFuture(value=42))
+    assert pool.run(lambda: None) == 42
+    pool._executor = _FakeExecutor(_BoundaryFuture(exc=TimeoutError("from fn")))
+    with pytest.raises(TimeoutError, match="from fn") as exc:
+        pool.run(lambda: None)
+    assert not isinstance(exc.value, SearchTimeout)
+    pool._executor = _FakeExecutor(_BoundaryFuture(exc=ValueError("boom")))
+    with pytest.raises(ValueError, match="boom"):
+        pool.run(lambda: None)

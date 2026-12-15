@@ -54,10 +54,14 @@ class SearchPool:
         try:
             return future.result(timeout=self.timeout_s)
         except FutureTimeout:
-            # On 3.11+ FutureTimeout is the builtin TimeoutError, so fn may
-            # have raised it itself: pass that through unchanged.
+            # The worker may have finished between the wait expiring and
+            # here, and on 3.11+ FutureTimeout is the builtin TimeoutError,
+            # which fn may raise itself. A finished future decides the result.
             if future.done():
-                raise
+                exc = future.exception()
+                if exc is None:
+                    return future.result()
+                raise exc from None
             raise SearchTimeout() from None
 
 
