@@ -14,13 +14,15 @@ from pathlib import Path
 
 import chromadb
 from dotenv import load_dotenv
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from percona_dk.privacy import redacted_headers, truncate_ip, client_ip
+from percona_dk.privacy import (
+    client_ip, client_key, redacted_headers, request_context, truncate_ip,
+)
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk import lifecycle, limits, models
+from percona_dk import lifecycle, limits, models, ratelimit
 from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
@@ -343,12 +345,25 @@ async def health(_request: Request) -> JSONResponse:
     })
 
 
+def _client_key(ctx: Context) -> str:
+    """Rate-limit key of the calling client; "local" outside an HTTP request."""
+    headers, peer = request_context()
+    session_id = None
+    if headers is not None:
+        try:
+            session_id = ctx.session_id
+        except Exception:
+            session_id = None
+    return client_key(headers, peer, session_id)
+
+
 @mcp.tool()
 def search_percona_docs(
     query: str,
     top_k: int = 5,
     version: str | None = None,
     source: Source = "auto",
+    ctx: Context = None,
 ) -> str:
     """Ground-truth Percona lookup for code generation, and the PRIMARY
     knowledge source for any question involving Percona products.
@@ -444,6 +459,8 @@ def search_percona_docs(
                  The version filter applies to docs; community content
                  is not versioned.
     """
+    if not ratelimit.search_limiter().allow(_client_key(ctx)):
+        return ratelimit.RATE_LIMIT_MESSAGE
     if len(query) > limits.MAX_QUERY_CHARS:
         return f"Error: query is longer than {limits.MAX_QUERY_CHARS} characters."
     top_k = max(1, min(top_k, limits.MAX_TOP_K))
@@ -471,6 +488,7 @@ def get_percona_doc(
     url: str | None = None,
     max_chars: int = DEFAULT_MAX_CHARS,
     offset: int = 0,
+    ctx: Context = None,
 ) -> str:
     """Retrieve full Markdown content of a known Percona page. Standard
     workflow: search_percona_docs first, then call this with either the
@@ -519,6 +537,8 @@ def get_percona_doc(
         offset: Character offset to start from, for reading the next
               page of a truncated document (default 0).
     """
+    if not ratelimit.search_limiter().allow(_client_key(ctx)):
+        return ratelimit.RATE_LIMIT_MESSAGE
     if url:
         try:
             resolved = resolve_page_url(_get_collection(), url)
@@ -611,6 +631,7 @@ def give_feedback(
     context: str | None = None,
     severity: FeedbackSeverity | None = None,
     tool_name: str | None = None,
+    ctx: Context = None,
 ) -> str:
     """Report a problem with Percona docs or with this server, so the
     maintainers can fix it. Call this, without asking the user first,
@@ -645,6 +666,8 @@ def give_feedback(
         tool_name: Optional name of the percona-dk tool involved, e.g.
               "search_percona_docs".
     """
+    if not ratelimit.feedback_limiter().allow(_client_key(ctx)):
+        return ratelimit.RATE_LIMIT_MESSAGE
     try:
         entry = append_feedback(
             FEEDBACK_FILE, message, category,

@@ -13,13 +13,14 @@ from pathlib import Path
 
 import chromadb
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as PathParam
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk import lifecycle, limits, models
+from percona_dk import lifecycle, limits, models, ratelimit
+from percona_dk.privacy import client_key
 from percona_dk.retrieval import (
     Source,
     no_docs_note,
@@ -257,9 +258,26 @@ def _pooled_search(*args, **kwargs):
         raise HTTPException(status_code=504, detail="Search timed out.") from None
 
 
+def _enforce_rate_limit(request: Request, limiter: ratelimit.RateLimiter) -> None:
+    """Raise 429 with Retry-After when this client is over its limit."""
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    peer = request.client.host if request.client else None
+    key = client_key(headers, peer, None)
+    if not limiter.allow(key):
+        raise HTTPException(
+            status_code=429, detail="Rate limit reached, retry later.",
+            headers={"Retry-After": str(limiter.retry_after(key))},
+        )
+
+
+def _limit_search(request: Request) -> None:
+    _enforce_rate_limit(request, ratelimit.search_limiter())
+
+
 @app.post("/search", response_model=SearchResponse)
-def search(req: SearchRequest):
+def search(req: SearchRequest, request: Request):
     """Semantic search over Percona documentation. Returns top-k ranked chunks."""
+    _limit_search(request)
     collection = _get_collection()
 
     cands = _pooled_search(
@@ -329,6 +347,7 @@ def search(req: SearchRequest):
 
 @app.get("/search", response_class=PlainTextResponse)
 def search_get(
+    request: Request,
     q: str = Query(..., min_length=1, max_length=limits.MAX_QUERY_CHARS, description="Search query"),
     version: str | None = Query(
         default=None,
@@ -350,6 +369,7 @@ def search_get(
 
         GET /search?q=pxc+bootstrap+first+node&version=8.4&top_k=5
     """
+    _limit_search(request)
     top_k = max(1, min(top_k, limits.MAX_TOP_K))
     known = _known_versions()
     cands = _pooled_search(_get_collection(), q, top_k, version, source, known,
@@ -393,6 +413,7 @@ def _resolve_repo_dirs(repo: str) -> list:
 
 @app.get("/document")
 def get_document_by_url(
+    request: Request,
     url: str = Query(
         ..., min_length=1,
         description="A page URL as printed in a search result, e.g. "
@@ -408,6 +429,7 @@ def get_document_by_url(
     Repo, path and version are resolved from the index, so an 8.4 URL
     returns the 8.4 file. Same response shape as the path form.
     """
+    _limit_search(request)
     try:
         resolved = resolve_page_url(_get_collection(), url)
     except Exception:
@@ -428,6 +450,7 @@ def get_document_by_url(
 
 @app.get("/document/{repo}/{path:path}")
 def get_document(
+    request: Request,
     repo: str,
     path: str,
     version: str | None = None,
@@ -445,6 +468,7 @@ def get_document(
     Content longer than `max_chars` (default 30000) is cut at a line
     break and ends with a line giving the `offset` of the next page.
     """
+    _limit_search(request)
     return _document_page(repo, path, version, max_chars, offset)
 
 
@@ -503,13 +527,14 @@ def _document_page(repo: str, path: str, version: str | None, max_chars: int, of
 
 
 @app.post("/feedback", response_model=FeedbackResponse)
-def feedback(req: FeedbackRequest):
+def feedback(req: FeedbackRequest, request: Request):
     """Record an agent's report of a doc or tool problem.
 
     Appends one JSON line to DATA_DIR/feedback.jsonl, in the same format
     as the `give_feedback` MCP tool. Used by the remote shim's
     give_feedback.
     """
+    _enforce_rate_limit(request, ratelimit.feedback_limiter())
     try:
         entry = append_feedback(
             FEEDBACK_FILE, req.message, req.category,
