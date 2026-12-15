@@ -144,6 +144,8 @@ def _fetch_targets(args: str) -> list[str]:
                     skip = i == len(word) - 1  # value is the next word
                     break
             continue
+        if word == "-":  # stdout/stdin placeholder, not a fetch target
+            continue
         targets.append(word.strip("'\""))
     return targets
 
@@ -166,7 +168,7 @@ def _fetches_non_percona(args: str) -> bool:
     return not urls and not targets
 
 
-_INTERP = re.compile(r"(?:python[23]?|perl)$")
+_INTERP = re.compile(r"(?:python[23]?(?:\.\d+)?|perl)$")
 
 
 def _runs_piped_input(seg: str) -> bool:
