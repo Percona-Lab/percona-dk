@@ -676,9 +676,14 @@ def main():
         from starlette.middleware import Middleware
 
         app = mcp.http_app(transport="sse", middleware=[Middleware(_HeaderLogMiddleware)])
-        uvicorn.run(app, host=args.host, port=args.port)
+        uvicorn.run(app, host=args.host, port=args.port, access_log=False)
     else:
-        mcp.run(transport=args.transport, host=args.host, port=args.port)
+        # mcp.run() would start uvicorn with access logs, which print the
+        # client IP and request line. Serve the same /mcp app ourselves.
+        import uvicorn
+
+        app = mcp.http_app(transport="streamable-http")
+        uvicorn.run(app, host=args.host, port=args.port, access_log=False)
 
 
 if __name__ == "__main__":

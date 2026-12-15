@@ -3,6 +3,7 @@
 import logging
 from datetime import date
 
+import pytest
 from fastapi.testclient import TestClient
 from fastmcp import Client
 
@@ -82,20 +83,77 @@ def test_search_log_has_no_query_text(corpus, caplog):  # noqa: F811
         client = TestClient(server.app)
         client.get("/search", params={"q": q})
         client.post("/search", json={"query": q})
-    # Only percona_dk's own records: the test client's httpx logger echoes the URL.
+    # Only the test client's own httpx logger is excluded (it echoes the URL).
     text = "\n".join(
-        r.getMessage() for r in caplog.records if r.name.startswith("percona_dk")
+        r.getMessage() for r in caplog.records if not r.name.startswith("httpx")
     )
     assert q not in text
     assert text.count("len=17") >= 3
 
 
-def test_tool_schema_hides_context():
+def test_context_param_is_hidden_from_tool_schema():
     import asyncio
-    from percona_dk import mcp_server
+    from fastmcp import Context, FastMCP
+
+    probe = FastMCP("probe")
+
+    @probe.tool()
+    def echo(text: str, ctx: Context) -> str:
+        return text
 
     async def _run():
-        async with Client(mcp_server.mcp) as c:
+        async with Client(probe) as c:
             return {t.name: t.inputSchema for t in await c.list_tools()}
-    schemas = asyncio.run(_run())
-    assert "ctx" not in schemas["search_percona_docs"]["properties"]
+    props = asyncio.run(_run())["echo"]["properties"]
+    assert "ctx" not in props and "text" in props
+
+
+def test_ip_normalisation_is_consistent():
+    day = date(2026, 1, 1)
+    base = privacy.daily_hash("1.2.3.4", day, b"k")
+    for variant in ("1.2.3.4:80", "::ffff:1.2.3.4", " 1.2.3.4 "):
+        assert privacy.daily_hash(variant, day, b"k") == base
+        assert privacy.truncate_ip(variant) == "1.2.3.0/24"
+    assert privacy.truncate_ip("[2001:db8:1::1]:443") == "2001:db8:1::/48"
+    assert privacy.daily_hash("[2001:db8:1::1]:443", day, b"k") == \
+        privacy.daily_hash("2001:db8:1::1", day, b"k")
+
+
+def test_invalid_ip_is_never_echoed():
+    day = date(2026, 1, 1)
+    assert privacy.truncate_ip("garbage") == "invalid"
+    assert privacy.daily_hash("garbage", day, b"k") == privacy.daily_hash("invalid", day, b"k")
+
+
+def test_client_ip_skips_empty_forwarded_entries():
+    assert privacy.client_ip({"x-forwarded-for": " , 9.9.9.9"}, "10.0.0.2") == "9.9.9.9"
+    assert privacy.client_ip({"x-forwarded-for": " , "}, "10.0.0.2") == "10.0.0.2"
+
+
+@pytest.mark.parametrize("argv", [
+    ["--transport", "sse"], ["--transport", "streamable-http"],
+])
+def test_mcp_http_transports_disable_access_log(monkeypatch, argv):
+    import sys
+    import uvicorn
+    from percona_dk import mcp_server, version_check
+
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: calls.append(kw))
+    monkeypatch.setattr(mcp_server, "_maybe_refresh", lambda: None)
+    monkeypatch.setattr(mcp_server, "_warmup", lambda: None)
+    monkeypatch.setattr(version_check, "print_version_notice", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["percona-dk-mcp", *argv])
+    mcp_server.main()
+    assert len(calls) == 1 and calls[0]["access_log"] is False
+
+
+def test_rest_server_disables_access_log(monkeypatch):
+    import uvicorn
+    from percona_dk import version_check
+
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: calls.append(kw))
+    monkeypatch.setattr(version_check, "print_version_notice", lambda: None)
+    server.main()
+    assert calls[0]["access_log"] is False

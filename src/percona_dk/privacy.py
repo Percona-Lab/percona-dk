@@ -26,25 +26,43 @@ def client_ip(headers: Mapping[str, str], peer: str | None) -> str | None:
     cf = (headers.get("cf-connecting-ip") or "").strip()
     if cf:
         return cf
-    fwd = (headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if fwd:
-        return fwd
+    for entry in (headers.get("x-forwarded-for") or "").split(","):
+        if entry.strip():
+            return entry.strip()
     return peer or None
 
 
-def truncate_ip(ip: str) -> str:
-    """IPv4 to its /24, IPv6 to its /48; unparseable input is not echoed."""
+def normalize_ip(raw: str) -> str:
+    """Canonical IP text: no port or brackets, IPv4-mapped IPv6 as IPv4.
+
+    Unparseable input becomes "invalid" so raw text is never hashed or logged.
+    """
+    text = raw.strip()
+    if text.startswith("["):
+        text = text[1:].split("]", 1)[0]
+    elif text.count(":") == 1:  # host:port; a bare IPv6 has several colons
+        text = text.split(":", 1)[0]
     try:
-        addr = ipaddress.ip_address(ip)
+        addr = ipaddress.ip_address(text)
     except ValueError:
         return "invalid"
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def truncate_ip(ip: str) -> str:
+    """IPv4 to its /24, IPv6 to its /48; unparseable input becomes "invalid"."""
+    norm = normalize_ip(ip)
+    if norm == "invalid":
+        return norm
+    addr = ipaddress.ip_address(norm)
     prefix = 24 if addr.version == 4 else 48
-    net = ipaddress.ip_network(f"{addr}/{prefix}", strict=False)
-    return str(net)
+    return str(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
 
 
 def daily_hash(ip: str, day: date, secret: bytes) -> str:
-    msg = f"{day.isoformat()}|{ip}".encode()
+    msg = f"{day.isoformat()}|{normalize_ip(ip)}".encode()
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:16]
 
 

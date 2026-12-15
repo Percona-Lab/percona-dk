@@ -531,7 +531,7 @@ def main():
     from percona_dk.version_check import print_version_notice
     print_version_notice()
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False)
 
 
 @app.get("/versions/{product}")
