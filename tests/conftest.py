@@ -12,13 +12,17 @@
 
 import pytest
 
-from percona_dk import (community, ingest, limits, mcp_server, models, ratelimit,
-                        retrieval, server)
+from percona_dk import (community, ingest, limits, mcp_server, models, privacy,
+                        ratelimit, retrieval, server)
 
 REAL_INDEX_TESTS = {"test_api.py", "test_verify_ingestion.py"}
 
 SEARCH_ENV = ("HYBRID", "COMMUNITY_PENALTY", "COMMUNITY_RRF_WEIGHT",
               "RERANKER", "RERANK_CANDIDATES", "EMBEDDING_MODEL")
+
+# Public-endpoint settings: tests see the defaults unless they set them.
+PUBLIC_ENV = ("DK_CLIENT_RATE_PER_MIN", "DK_MAX_CONCURRENT", "DK_SEARCH_TIMEOUT_S",
+              "DK_TRUST_PROXY_HEADERS", "DK_HASH_SECRET")
 
 # Module attribute -> path under the tmp data dir.
 _DATA_PATHS = {
@@ -33,14 +37,14 @@ _DATA_PATHS = {
 
 @pytest.fixture(autouse=True)
 def _isolate(request, tmp_path_factory, monkeypatch):
-    for name in SEARCH_ENV:
+    for name in SEARCH_ENV + PUBLIC_ENV:
         monkeypatch.delenv(name, raising=False)
 
     for flag in ("_penalty_warned", "_rrf_weight_warned",
                  "_lexical_missing_warned", "_hybrid_warned"):
         monkeypatch.setattr(retrieval, flag, False)
     monkeypatch.setattr(limits, "_pool", None)
-    monkeypatch.delenv("DK_CLIENT_RATE_PER_MIN", raising=False)
+    monkeypatch.setattr(privacy, "_secret", None)
     monkeypatch.setattr(ratelimit, "_search", None)
     monkeypatch.setattr(ratelimit, "_feedback", None)
     monkeypatch.setattr(models, "_reranker_model", None)

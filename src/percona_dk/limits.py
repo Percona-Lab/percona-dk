@@ -54,6 +54,10 @@ class SearchPool:
         try:
             return future.result(timeout=self.timeout_s)
         except FutureTimeout:
+            # On 3.11+ FutureTimeout is the builtin TimeoutError, so fn may
+            # have raised it itself: pass that through unchanged.
+            if future.done():
+                raise
             raise SearchTimeout() from None
 
 

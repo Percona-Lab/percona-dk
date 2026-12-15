@@ -3,7 +3,8 @@
 Cloudflare limits per IP at the edge; these limits are per client key (see
 privacy.client_key) and protect the search pool and the feedback file from
 one noisy client. In memory, per process. The "local" key (stdio, in-memory
-client) is never limited.
+client, no HTTP request) is never limited; HTTP callers with no IP and no
+session share the limited "anon" key.
 """
 
 import math

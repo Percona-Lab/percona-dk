@@ -433,7 +433,7 @@ def get_document_by_url(
     try:
         resolved = resolve_page_url(_get_collection(), url)
     except Exception:
-        log.warning("URL resolution failed for %r", url, exc_info=True)
+        log.warning("URL resolution failed (url len=%d)", len(url), exc_info=True)
         resolved = None
     if resolved is None:
         raise HTTPException(
@@ -567,10 +567,17 @@ def health():
 
 def main():
     """CLI entrypoint for percona-dk-server."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Percona DK REST API server")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8000, help="Bind port (default 8000)")
+    args = parser.parse_args()
+
     from percona_dk.version_check import print_version_notice
     print_version_notice()
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False)
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False)
 
 
 @app.get("/versions/{product}")

@@ -52,6 +52,18 @@ def test_pool_propagates_exception_and_frees_slot():
     assert pool.run(lambda: "ok") == "ok"
 
 
+def test_pool_reraises_builtin_timeout_from_fn_unchanged():
+    pool = SearchPool(1, 5)
+
+    def boom():
+        raise TimeoutError("from fn")
+
+    with pytest.raises(TimeoutError, match="from fn") as exc:
+        pool.run(boom)
+    assert not isinstance(exc.value, SearchTimeout)
+    assert pool.run(lambda: "ok") == "ok"
+
+
 def test_pool_singleton_reads_env(monkeypatch):
     monkeypatch.setattr(limits, "_pool", None)
     monkeypatch.setenv("DK_MAX_CONCURRENT", "2")

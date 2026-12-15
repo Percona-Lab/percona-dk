@@ -19,7 +19,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from percona_dk.privacy import (
-    client_ip, client_keys, redacted_headers, request_context, truncate_ip,
+    client_ip, client_keys, install_tool_arg_redaction, redacted_headers,
+    request_context, truncate_ip,
 )
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, limits, models, ratelimit
@@ -51,6 +52,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger(__name__)
+# FastMCP logs invalid tool arguments with their values (queries, feedback).
+install_tool_arg_redaction()
 
 # ---------------------------------------------------------------------------
 # Configuration (shared with ingest.py / server.py)
@@ -543,7 +546,7 @@ def get_percona_doc(
         try:
             resolved = resolve_page_url(_get_collection(), url)
         except Exception:
-            log.warning("URL resolution failed for %r", url, exc_info=True)
+            log.warning("URL resolution failed (url len=%d)", len(url), exc_info=True)
             resolved = None
         if resolved is None:
             return (
@@ -707,14 +710,16 @@ def main():
         from starlette.middleware import Middleware
 
         app = mcp.http_app(transport="sse", middleware=[Middleware(_HeaderLogMiddleware)])
-        uvicorn.run(app, host=args.host, port=args.port, access_log=False)
+        uvicorn.run(app, host=args.host, port=args.port, access_log=False,
+                    timeout_graceful_shutdown=2)
     else:
         # mcp.run() would start uvicorn with access logs, which print the
         # client IP and request line. Serve the same /mcp app ourselves.
         import uvicorn
 
         app = mcp.http_app(transport="streamable-http")
-        uvicorn.run(app, host=args.host, port=args.port, access_log=False)
+        uvicorn.run(app, host=args.host, port=args.port, access_log=False,
+                    timeout_graceful_shutdown=2)
 
 
 if __name__ == "__main__":

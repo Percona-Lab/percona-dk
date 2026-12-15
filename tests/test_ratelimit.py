@@ -156,6 +156,7 @@ class _PoolAfterTwo:
 
 
 def _as_remote(monkeypatch, ip="203.0.113.7"):
+    monkeypatch.setenv("DK_TRUST_PROXY_HEADERS", "1")
     monkeypatch.setattr(
         mcp_server, "request_context", lambda: ({"x-forwarded-for": ip}, "10.0.0.1"))
 
@@ -255,6 +256,7 @@ def test_rest_search_and_document_routes_limited(monkeypatch):
 @pytest.mark.usefixtures("corpus")
 def test_rest_clients_independent_and_unlimited_routes(monkeypatch):
     monkeypatch.setenv("DK_CLIENT_RATE_PER_MIN", "1")
+    monkeypatch.setenv("DK_TRUST_PROXY_HEADERS", "1")
     c = TestClient(server.app)
     h1, h2 = {"cf-connecting-ip": "198.51.100.1"}, {"cf-connecting-ip": "198.51.100.2"}
     assert c.get("/document/pxb-docs/a.md", headers=h1).status_code != 429
@@ -263,3 +265,64 @@ def test_rest_clients_independent_and_unlimited_routes(monkeypatch):
     for path in ("/health", "/stats", "/versions/pxb"):
         for _ in range(3):
             assert c.get(path, headers=h1).status_code != 429
+
+
+# --- real streamable-http transport (no request_context monkeypatching) -------
+
+@pytest.fixture
+def http_mcp_url():
+    """Serve mcp.http_app(streamable-http) with uvicorn on a free local port."""
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    app = mcp_server.mcp.http_app(transport="streamable-http")
+    srv = uvicorn.Server(uvicorn.Config(
+        app, host="127.0.0.1", port=port, access_log=False, log_level="warning"))
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 10
+    while not srv.started:
+        if time.monotonic() > deadline:
+            pytest.fail("uvicorn did not start")
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}/mcp"
+    srv.should_exit = True
+    t.join(5)
+
+
+def _feedback_in_new_sessions(url, header_sets) -> list[str]:
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    async def _one(headers):
+        async with Client(StreamableHttpTransport(url, headers=headers)) as c:
+            r = await c.call_tool("give_feedback", {"message": "m", "category": "other"})
+            return r.content[0].text
+
+    async def _all():
+        return [await _one(h) for h in header_sets]
+    return asyncio.run(_all())
+
+
+def test_real_http_spoofed_headers_ignored_without_trust(monkeypatch, http_mcp_url):
+    monkeypatch.delenv("DK_TRUST_PROXY_HEADERS", raising=False)
+    hs = [{"cf-connecting-ip": f"198.51.100.{i}"} for i in range(6)]
+    outs = _feedback_in_new_sessions(http_mcp_url, hs)
+    assert all(o.startswith("Thanks") for o in outs[:5])
+    assert outs[5] == "Error: rate limit reached, retry later."
+
+
+def test_real_http_trusted_proxy_headers_key_by_client_ip(monkeypatch, http_mcp_url):
+    monkeypatch.setenv("DK_TRUST_PROXY_HEADERS", "1")
+    distinct = [{"cf-connecting-ip": f"198.51.100.{i}"} for i in range(6)]
+    assert all(o.startswith("Thanks")
+               for o in _feedback_in_new_sessions(http_mcp_url, distinct))
+    same = [{"cf-connecting-ip": "203.0.113.50"}] * 6
+    outs = _feedback_in_new_sessions(http_mcp_url, same)
+    assert all(o.startswith("Thanks") for o in outs[:5])
+    assert outs[5] == "Error: rate limit reached, retry later."

@@ -2,7 +2,13 @@
 
 Full IP addresses and query text must never reach the logs. Rate limits and
 metrics identify a client by an MCP session id or a per-day keyed hash of
-its IP, so the key cannot be linked across days.
+its IP. The hash is pseudonymous, not anonymous: anyone holding
+DK_HASH_SECRET can recompute it for a known IP. Without the secret it cannot
+be reversed or linked across days, because the day is part of the input.
+
+Forwarded client-IP headers (CF-Connecting-IP, X-Forwarded-For) are only
+trusted when DK_TRUST_PROXY_HEADERS is set; otherwise anyone could spoof
+them and pick their own rate-limit key.
 """
 
 import hashlib
@@ -18,17 +24,34 @@ log = logging.getLogger(__name__)
 
 _KEPT_HEADERS = ("user-agent", "mcp-protocol-version", "content-length")
 
+LOCAL_KEY = "local"  # no HTTP request at all (stdio, in-memory client)
+ANON_KEY = "anon"    # HTTP request with no IP and no session: one shared bucket
+
+_TRUE = {"1", "true", "yes", "on"}
+
 _secret: bytes | None = None
 
 
+def trust_proxy_headers() -> bool:
+    """DK_TRUST_PROXY_HEADERS, read at call time (default off)."""
+    return os.environ.get("DK_TRUST_PROXY_HEADERS", "").strip().lower() in _TRUE
+
+
 def client_ip(headers: Mapping[str, str], peer: str | None) -> str | None:
-    """Real client IP: cf-connecting-ip, then first x-forwarded-for, then peer."""
-    cf = (headers.get("cf-connecting-ip") or "").strip()
-    if cf:
-        return cf
-    for entry in (headers.get("x-forwarded-for") or "").split(","):
-        if entry.strip():
-            return entry.strip()
+    """Client IP for keys and logs.
+
+    Untrusted (default): the socket peer only. Trusted: cf-connecting-ip,
+    else the right-most non-empty x-forwarded-for entry (the one our own
+    proxy appended), else the peer.
+    """
+    if trust_proxy_headers():
+        cf = (headers.get("cf-connecting-ip") or "").strip()
+        if cf:
+            return cf
+        entries = [e.strip() for e in (headers.get("x-forwarded-for") or "").split(",")]
+        entries = [e for e in entries if e]
+        if entries:
+            return entries[-1]
     return peer or None
 
 
@@ -82,16 +105,20 @@ def secret() -> bytes:
 def client_key(
     headers: Mapping[str, str] | None, peer: str | None, session_id: str | None
 ) -> str:
-    """Stable per-client key; "local" when there is no HTTP request."""
+    """Stable per-client key; "local" only when there is no HTTP request.
+
+    An HTTP request with neither session nor IP gets the shared "anon" key,
+    which is rate-limited like any other.
+    """
     if headers is None:
-        return "local"
+        return LOCAL_KEY
     if session_id:
         return f"s:{session_id}"
     ip = client_ip(headers, peer)
     if ip:
         today = datetime.now(timezone.utc).date()
         return f"ip:{daily_hash(ip, today, secret())}"
-    return "local"
+    return ANON_KEY
 
 
 def client_keys(
@@ -99,10 +126,11 @@ def client_keys(
 ) -> list[str]:
     """All rate-limit keys of a client: its hashed IP and, if any, its MCP session.
 
-    ["local"] when there is no HTTP request (or nothing identifies the client).
+    ["local"] only when there is no HTTP request; ["anon"] when an HTTP
+    request carries neither an IP nor a session.
     """
     if headers is None:
-        return ["local"]
+        return [LOCAL_KEY]
     keys: list[str] = []
     ip = client_ip(headers, peer)
     if ip:
@@ -110,7 +138,7 @@ def client_keys(
         keys.append(f"ip:{daily_hash(ip, today, secret())}")
     if session_id:
         keys.append(f"s:{session_id}")
-    return keys or ["local"]
+    return keys or [ANON_KEY]
 
 
 def redacted_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -127,3 +155,69 @@ def request_context() -> tuple[dict[str, str] | None, str | None]:
         return None, None
     headers = {k.lower(): v for k, v in req.headers.items()}
     return headers, (req.client.host if req.client else None)
+
+
+_INVALID_ARGS = "Invalid arguments for tool"
+_SAFE_LOC = 40
+
+
+def _loc_text(loc) -> str:
+    parts = []
+    for p in loc if isinstance(loc, (list, tuple)) else ():
+        if isinstance(p, int) or (isinstance(p, str) and p.isidentifier()
+                                  and len(p) <= _SAFE_LOC):
+            parts.append(str(p))
+        else:
+            parts.append("?")
+    return ".".join(parts) or "-"
+
+
+def _error_summary(detail) -> str:
+    """Error types and locations of a pydantic errors() list; never inputs."""
+    if isinstance(detail, list) and all(isinstance(e, Mapping) for e in detail):
+        return "; ".join(
+            f"{e.get('type', 'error')} at {_loc_text(e.get('loc'))}" for e in detail
+        ) or "details withheld"
+    return "details withheld"
+
+
+class ToolArgRedactor(logging.Filter):
+    """Strip argument values from FastMCP's "Invalid arguments for tool" logs.
+
+    FastMCP logs pydantic errors() for a bad tool call, and each error carries
+    the offending `input` (a search query, a feedback message). Keep only the
+    tool name and each error's type and location.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.msg
+        if not (isinstance(msg, str) and msg.startswith(_INVALID_ARGS)):
+            return True
+        args = record.args if isinstance(record.args, tuple) else ()
+        if len(args) >= 1 and isinstance(args[0], str) and "%r" in msg:
+            detail = args[1] if len(args) >= 2 else None
+            record.msg = _INVALID_ARGS + " %r: %s"
+            record.args = (args[0], _error_summary(detail))
+        else:
+            record.msg = _INVALID_ARGS + " (details withheld)"
+            record.args = None
+        return True
+
+
+_redactor = ToolArgRedactor()
+
+
+def install_tool_arg_redaction() -> None:
+    """Add the redactor to the fastmcp logger and every fastmcp.* logger.
+
+    Logger filters apply only to records created on that logger, not to
+    records propagated from children, so each existing logger gets it.
+    Idempotent.
+    """
+    names = ["fastmcp", "fastmcp.server.server"] + [
+        n for n in list(logging.root.manager.loggerDict) if n.startswith("fastmcp.")
+    ]
+    for name in names:
+        logger = logging.getLogger(name)
+        if _redactor not in logger.filters:
+            logger.addFilter(_redactor)
