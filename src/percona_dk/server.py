@@ -20,8 +20,9 @@ from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, models
-from percona_dk.safety import frame_result, sanitize_text
+from percona_dk.safety import COMMUNITY_LABEL, frame_result, sanitize_text
 from percona_dk.retrieval import (
+    COMMUNITY_SOURCES,
     Source,
     no_docs_note,
     search as run_search,
@@ -272,8 +273,8 @@ def search(req: SearchRequest):
                     source_repo=meta["source_repo"],
                     version=meta.get("version") or None,
                     file_path=meta["file_path"],
-                    heading_hierarchy=meta["heading_hierarchy"],
-                    page_url=meta["page_url"],
+                    heading_hierarchy=sanitize_text(meta["heading_hierarchy"]),
+                    page_url=sanitize_text(meta["page_url"]),
                     score=score,
                 )
             )
@@ -436,6 +437,14 @@ def get_document(
     return _document_page(repo, path, version, max_chars, offset)
 
 
+def _community_label(source: str, offset: int) -> str:
+    """The community label for the first page of a community document,
+    kept outside the paginated text so offsets stay document-relative."""
+    if source in COMMUNITY_SOURCES and offset <= 0:
+        return f"> {COMMUNITY_LABEL}\n\n"
+    return ""
+
+
 def _document_page(repo: str, path: str, version: str | None, max_chars: int, offset: int) -> dict:
     """Read one doc file and return one page of it as the /document JSON body."""
     candidates = _resolve_repo_dirs(repo)
@@ -483,7 +492,8 @@ def _document_page(repo: str, path: str, version: str | None, max_chars: int, of
         "repo": repo,
         "version": version,
         "path": path,
-        "content": paginate(content, max_chars=max_chars, offset=offset),
+        "content": _community_label(repo_dir.name, offset)
+        + paginate(content, max_chars=max_chars, offset=offset),
         "offset": max(0, offset),
         "total_chars": len(content),
     }

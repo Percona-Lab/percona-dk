@@ -923,7 +923,23 @@ def main():
         "--rebuild-lexical", action="store_true",
         help="Rebuild the keyword index (lexical.db) from the existing "
              "collection without re-embedding, then exit.")
+    parser.add_argument(
+        "--rescreen-community", action="store_true",
+        help="Re-run injection detection over the forum and blog chunks "
+             "already indexed, quarantine flagged posts, then exit.")
     args, _unknown = parser.parse_known_args()
+    if args.rescreen_community:
+        try:
+            collection = _get_collection(create=False)
+        except Exception as e:
+            print(f"error: no collection {models.collection_name()!r} in {CHROMA_DIR} "
+                  f"({e}); run `python -m percona_dk.ingest` first",
+                  file=sys.stderr)
+            sys.exit(1)
+        from percona_dk.community import QUARANTINE_FILE, rescreen_community
+        n = rescreen_community(collection)
+        print(f"Community re-screen: {n} post(s) quarantined (see {QUARANTINE_FILE})")
+        return
     if args.rebuild_lexical:
         start = time.monotonic()
         try:

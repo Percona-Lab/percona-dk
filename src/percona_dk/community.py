@@ -29,7 +29,9 @@ from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
 
-from percona_dk.safety import injection_findings
+from percona_dk import ingest as _ingest
+from percona_dk.retrieval import COMMUNITY_SOURCES
+from percona_dk.safety import html_findings, injection_findings
 from percona_dk.ingest import (
     DATA_DIR,
     REPOS_DIR,
@@ -183,15 +185,78 @@ def _quarantine(source_repo: str, page_url: str, findings: list[str]) -> None:
         log.warning("Could not write quarantine log %s: %s", QUARANTINE_FILE, e)
 
 
-def _screen_blog_post(url: str, text_md: str, file_path: str) -> bool:
-    """True if the post was quarantined; also removes any older local copy."""
+def _findings(text_md: str, raw_html: str) -> list[str]:
+    """Injection findings for a post: its text plus a raw-HTML check (comments
+    and hidden elements, which stripping the HTML would lose)."""
     findings = injection_findings(text_md)
+    if "hidden_html" not in findings and html_findings(raw_html):
+        findings.append("hidden_html")
+    return findings
+
+
+def _screen_blog_post(url: str, text_md: str, file_path: str, raw_html: str = "") -> bool:
+    """True if the post was quarantined; also removes any older local copy."""
+    findings = _findings(text_md, raw_html)
     if not findings:
         return False
     _quarantine(BLOG_SOURCE, url, findings)
     (REPOS_DIR / BLOG_SOURCE / file_path).unlink(missing_ok=True)
     log.info("Blog: quarantined 1 post")
     return True
+
+
+_FINDING_ORDER = ("assistant_directive", "pipe_to_shell", "hidden_html")
+_RESCREEN_PAGE = 5000
+
+
+def _flagged_community_pages(collection) -> dict[tuple[str, str], dict]:
+    """{(source_repo, page_url): {"ids", "files", "findings"}} for every
+    community page with at least one chunk that injection_findings flags."""
+    pages: dict[tuple[str, str], dict] = {}
+    where = {"source_repo": {"$in": sorted(COMMUNITY_SOURCES)}}
+    offset = 0
+    while True:
+        got = collection.get(where=where, include=["documents", "metadatas"],
+                             limit=_RESCREEN_PAGE, offset=offset)
+        if not got["ids"]:
+            break
+        for cid, doc, meta in zip(got["ids"], got["documents"], got["metadatas"]):
+            key = (meta.get("source_repo", ""), meta.get("page_url", ""))
+            page = pages.setdefault(key, {"ids": [], "files": set(), "findings": set()})
+            page["ids"].append(cid)
+            if meta.get("file_path"):
+                page["files"].add(meta["file_path"])
+            page["findings"].update(injection_findings(doc or ""))
+        offset += len(got["ids"])
+    return {k: v for k, v in pages.items() if v["findings"]}
+
+
+def rescreen_community(collection) -> int:
+    """Re-run injection detection over community chunks already indexed.
+
+    Pages indexed before detection existed (or before it caught a form) are
+    only re-screened by a normal ingest when they change. A flagged page
+    loses all its chunks (Chroma and, if present, the keyword index) and its
+    local files, and gets a quarantine line. Returns the number of pages
+    quarantined.
+    """
+    flagged = _flagged_community_pages(collection)
+    ids = [cid for page in flagged.values() for cid in page["ids"]]
+    for i in range(0, len(ids), _RESCREEN_PAGE):
+        batch = ids[i:i + _RESCREEN_PAGE]
+        collection.delete(ids=batch)
+        lexical = _ingest._lexical_index()
+        # Never create a keyword index here: servers would trust a partial one.
+        if lexical.exists:
+            _ingest._lexical_write("delete", lexical.delete, batch)
+    for (source_repo, page_url), page in flagged.items():
+        for fp in page["files"]:
+            (REPOS_DIR / source_repo / fp).unlink(missing_ok=True)
+        findings = [f for f in _FINDING_ORDER if f in page["findings"]]
+        _quarantine(source_repo, page_url, findings)
+    log.info("Re-screen: quarantined %d community page(s), %d chunk(s)",
+             len(flagged), len(ids))
+    return len(flagged)
 
 
 def _write_local(path: Path, content: str) -> None:
@@ -240,8 +305,9 @@ def _fetch_blog_sitemap() -> list[tuple[str, str]]:
     return out
 
 
-def _parse_blog_page(url: str, html: str) -> tuple[str, str, str]:
-    """Extract (title, date, body_markdown) from a blog post HTML page."""
+def _parse_blog_page(url: str, html: str) -> tuple[str, str, str, str]:
+    """Extract (title, date, body_markdown, article_html) from a blog post
+    HTML page. article_html is the raw article, for the hidden-HTML check."""
     soup = BeautifulSoup(html, "html.parser")
 
     title = ""
@@ -262,14 +328,15 @@ def _parse_blog_page(url: str, html: str) -> tuple[str, str, str]:
 
     article = soup.find("article") or soup.find("main") or soup.body
     if article is None:
-        return title, date, ""
+        return title, date, "", ""
 
     for selector in ["nav", "header", "footer", "aside", ".share", ".social", "script", "style"]:
         for el in article.select(selector):
             el.decompose()
 
-    body = _strip_html(str(article))
-    return title or "Untitled", date, body
+    article_html = str(article)
+    body = _strip_html(article_html)
+    return title or "Untitled", date, body, article_html
 
 
 def ingest_blog(collection, state: dict) -> tuple[int, int]:
@@ -321,7 +388,7 @@ def ingest_blog(collection, state: dict) -> tuple[int, int]:
             time.sleep(REQUEST_DELAY)
             continue
 
-        title, date, body = _parse_blog_page(url, resp.text)
+        title, date, body, article_html = _parse_blog_page(url, resp.text)
         if not body:
             log.warning("Blog: empty body for %s", url)
             time.sleep(REQUEST_DELAY)
@@ -333,7 +400,7 @@ def ingest_blog(collection, state: dict) -> tuple[int, int]:
         text_md += body
 
         file_path = f"posts/{pid}.md"
-        if _screen_blog_post(url, text_md, file_path):
+        if _screen_blog_post(url, text_md, file_path, raw_html=article_html):
             time.sleep(REQUEST_DELAY)
             continue
 
@@ -496,7 +563,7 @@ def _build_topic_chunks(topic: dict, categories: dict[int, str]) -> tuple[list[d
         file_path = f"t/{tid}/{post_num}.md"
         page_url = f"{FORUM_BASE}/t/{slug}/{tid}/{post_num}"
 
-        findings = injection_findings(text_md)
+        findings = _findings(text_md, cooked)
         if findings:
             _quarantine(FORUM_SOURCE, page_url, findings)
             quarantined += 1

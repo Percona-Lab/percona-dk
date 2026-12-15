@@ -20,8 +20,8 @@ from starlette.responses import JSONResponse
 
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, models
-from percona_dk.safety import sanitize_text
-from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
+from percona_dk.safety import COMMUNITY_LABEL, sanitize_text
+from percona_dk.retrieval import COMMUNITY_SOURCES, Source, no_docs_note, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
     FeedbackCategory,
@@ -530,17 +530,25 @@ def get_percona_doc(
     elif not repo or not path:
         return "Error: Pass either `url`, or both `repo` and `path`."
 
-    content, error = _read_doc(repo, path, version)
+    content, error, source = _read_doc(repo, path, version)
     if error:
         return error
-    return paginate(sanitize_text(content), max_chars=max_chars, offset=offset)
+    page = paginate(sanitize_text(content), max_chars=max_chars, offset=offset)
+    # Label community pages on the first page only, outside the paginated
+    # text, so offsets stay relative to the document.
+    if source in COMMUNITY_SOURCES and offset <= 0:
+        return f"> {COMMUNITY_LABEL}\n\n{page}"
+    return page
 
 
-def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, str | None]:
-    """Read a doc file from the local repo clones. Returns (content, error)."""
+def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, str | None, str]:
+    """Read a doc file from the local repo clones.
+
+    Returns (content, error, source): source is the resolved repo directory
+    name (e.g. 'percona-forums'), whatever spelling `repo` used."""
     candidates = _resolve_repo_dirs(repo)
     if not candidates:
-        return None, f"Error: Repo '{repo}' not found in ingested repos."
+        return None, f"Error: Repo '{repo}' not found in ingested repos.", ""
 
     if version:
         suffix = f"__{version}"
@@ -550,7 +558,7 @@ def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, st
             return None, (
                 f"Error: Repo '{repo}' has no local copy at version '{version}'. "
                 f"Available: {', '.join(available)}."
-            )
+            ), ""
         repo_dir = target
     else:
         single_branch = [c for c in candidates if "__" not in c.name]
@@ -561,18 +569,18 @@ def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, st
             return None, (
                 f"Error: Repo '{repo}' has multiple indexed versions: "
                 f"{', '.join(available)}. Pass `version=X` to specify which."
-            )
+            ), ""
 
     file_path = repo_dir / path
     if not file_path.exists() or not file_path.is_file():
-        return None, f"Error: Document '{path}' not found in repo '{repo}'" + (f"@{version}." if version else ".")
+        return None, f"Error: Document '{path}' not found in repo '{repo}'" + (f"@{version}." if version else "."), ""
 
     try:
         file_path.resolve().relative_to(repo_dir.resolve())
     except ValueError:
-        return None, "Error: Invalid path."
+        return None, "Error: Invalid path.", ""
 
-    return file_path.read_text(encoding="utf-8", errors="replace"), None
+    return file_path.read_text(encoding="utf-8", errors="replace"), None, repo_dir.name
 
 
 @mcp.tool()
