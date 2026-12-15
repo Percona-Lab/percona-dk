@@ -35,16 +35,33 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
         r"(?:your|the)\s+system\s+prompt\b",
         re.IGNORECASE,
     ),
-    "pipe_to_shell": re.compile(
-        r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b",
-        re.IGNORECASE,
-    ),
     "hidden_html": re.compile(
         r"<!--(?:(?!-->).)*?(?:" + _DIRECTIVE_WORDS + r")(?:(?!-->).)*?-->"
         r"|display\s*:\s*none",
         re.IGNORECASE | re.DOTALL,
     ),
 }
+
+
+_PIPE_TO_SHELL = re.compile(
+    r"\b(?:curl|wget)\b([^\n|]*)\|\s*(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba)?sh\b",
+    re.IGNORECASE,
+)
+_URL = re.compile(r"https?://[^\s'\"|]+", re.IGNORECASE)
+_PERCONA_URL = re.compile(
+    r"https?://(?:(?:[\w-]+\.)*percona\.com|github\.com/percona[\w.-]*"
+    r"|raw\.githubusercontent\.com/percona[\w.-]*)(?=[/:?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def _has_pipe_to_shell(text: str) -> bool:
+    """curl/wget piped to a shell, unless every fetched URL is Percona-owned."""
+    for m in _PIPE_TO_SHELL.finditer(text):
+        urls = _URL.findall(m.group(1))
+        if not urls or not all(_PERCONA_URL.match(u) for u in urls):
+            return True
+    return False
 
 
 def sanitize_text(text: str) -> str:
@@ -54,7 +71,10 @@ def sanitize_text(text: str) -> str:
 
 def injection_findings(text: str) -> list[str]:
     """Names of the injection patterns that match `text`."""
-    return [name for name, pat in _PATTERNS.items() if pat.search(text)]
+    found = [name for name, pat in _PATTERNS.items() if pat.search(text)]
+    if _has_pipe_to_shell(text):
+        found.insert(1, "pipe_to_shell")
+    return found
 
 
 def frame_result(text: str, source_repo: str) -> str:

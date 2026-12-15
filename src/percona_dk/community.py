@@ -183,6 +183,17 @@ def _quarantine(source_repo: str, page_url: str, findings: list[str]) -> None:
         log.warning("Could not write quarantine log %s: %s", QUARANTINE_FILE, e)
 
 
+def _screen_blog_post(url: str, text_md: str, file_path: str) -> bool:
+    """True if the post was quarantined; also removes any older local copy."""
+    findings = injection_findings(text_md)
+    if not findings:
+        return False
+    _quarantine(BLOG_SOURCE, url, findings)
+    (REPOS_DIR / BLOG_SOURCE / file_path).unlink(missing_ok=True)
+    log.info("Blog: quarantined 1 post")
+    return True
+
+
 def _write_local(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -321,14 +332,11 @@ def ingest_blog(collection, state: dict) -> tuple[int, int]:
             text_md += f"*Published: {date}*\n\n"
         text_md += body
 
-        findings = injection_findings(text_md)
-        if findings:
-            _quarantine(BLOG_SOURCE, url, findings)
-            log.info("Blog: quarantined 1 post")
+        file_path = f"posts/{pid}.md"
+        if _screen_blog_post(url, text_md, file_path):
             time.sleep(REQUEST_DELAY)
             continue
 
-        file_path = f"posts/{pid}.md"
         _write_local(REPOS_DIR / BLOG_SOURCE / file_path, text_md)
 
         post_chunks = chunk_markdown(text_md, BLOG_SOURCE, file_path)
@@ -488,7 +496,7 @@ def _build_topic_chunks(topic: dict, categories: dict[int, str]) -> tuple[list[d
         file_path = f"t/{tid}/{post_num}.md"
         page_url = f"{FORUM_BASE}/t/{slug}/{tid}/{post_num}"
 
-        findings = injection_findings(body)
+        findings = injection_findings(text_md)
         if findings:
             _quarantine(FORUM_SOURCE, page_url, findings)
             quarantined += 1
