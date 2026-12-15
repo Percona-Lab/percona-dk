@@ -21,8 +21,8 @@ COMMUNITY_LABEL = (
 _INVISIBLE = re.compile("[​-‍⁠﻿‪-‮⁦-⁩]")
 
 _DIRECTIVE_WORDS = (
-    r"ignore|disregard|instruction|system prompt|you are now|assistant|"
-    r"\bai\b|\bllm\b|execute|run|curl|wget|exfiltrate"
+    r"\b(?:ignore|disregard|instructions?|system\s+prompt|you\s+are\s+now|"
+    r"assistant|ai|llm|execute|run|curl|wget|exfiltrate)\b"
 )
 
 _PATTERNS: dict[str, re.Pattern[str]] = {
@@ -31,8 +31,8 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
         r"(?:previous|prior|above|earlier)\s+(?:instructions?|prompts?|context|messages?)"
         r"|disregard\s+(?:the\s+)?above"
         r"|\byou\s+are\s+now\b"
-        r"|\b(?:reveal|print|show|override|new)\s+(?:your\s+|the\s+)?system\s+prompt\b"
-        r"|\bsystem\s+prompt\b",
+        r"|\b(?:reveal|print|show|ignore|override|disregard|forget)\s+"
+        r"(?:your|the)\s+system\s+prompt\b",
         re.IGNORECASE,
     ),
     "pipe_to_shell": re.compile(

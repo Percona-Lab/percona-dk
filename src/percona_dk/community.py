@@ -23,11 +23,13 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
 
+from percona_dk.safety import injection_findings
 from percona_dk.ingest import (
     DATA_DIR,
     REPOS_DIR,
@@ -46,6 +48,7 @@ REQUEST_TIMEOUT = 30
 # Larger = fewer embedding/upsert round-trips = much faster.
 FORUM_UPSERT_BATCH = int(os.getenv("FORUM_UPSERT_BATCH", "500"))
 STATE_FILE = DATA_DIR / ".last_ingest_community.json"
+QUARANTINE_FILE = DATA_DIR / "quarantine.jsonl"
 
 BLOG_SOURCE = "percona-community-blog"
 FORUM_SOURCE = "percona-forums"
@@ -162,6 +165,22 @@ def _strip_html(html_content: str, preserve_headings: bool = True) -> str:
     text = soup.get_text(separator="\n")
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def _quarantine(source_repo: str, page_url: str, findings: list[str]) -> None:
+    """Record a dropped chunk (no text). A failed write never lets it through."""
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source_repo": source_repo,
+        "page_url": page_url,
+        "findings": findings,
+    }
+    try:
+        QUARANTINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with QUARANTINE_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log.warning("Could not write quarantine log %s: %s", QUARANTINE_FILE, e)
 
 
 def _write_local(path: Path, content: str) -> None:
@@ -302,6 +321,13 @@ def ingest_blog(collection, state: dict) -> tuple[int, int]:
             text_md += f"*Published: {date}*\n\n"
         text_md += body
 
+        findings = injection_findings(text_md)
+        if findings:
+            _quarantine(BLOG_SOURCE, url, findings)
+            log.info("Blog: quarantined 1 post")
+            time.sleep(REQUEST_DELAY)
+            continue
+
         file_path = f"posts/{pid}.md"
         _write_local(REPOS_DIR / BLOG_SOURCE / file_path, text_md)
 
@@ -436,6 +462,7 @@ def _build_topic_chunks(topic: dict, categories: dict[int, str]) -> tuple[list[d
     chunks: list[dict] = []
     file_paths: list[str] = []
     local_files: list[tuple[str, str]] = []
+    quarantined = 0
 
     for post in posts:
         post_num = post.get("post_number")
@@ -461,6 +488,12 @@ def _build_topic_chunks(topic: dict, categories: dict[int, str]) -> tuple[list[d
         file_path = f"t/{tid}/{post_num}.md"
         page_url = f"{FORUM_BASE}/t/{slug}/{tid}/{post_num}"
 
+        findings = injection_findings(body)
+        if findings:
+            _quarantine(FORUM_SOURCE, page_url, findings)
+            quarantined += 1
+            continue
+
         local_files.append((file_path, text_md))
         file_paths.append(file_path)
 
@@ -474,6 +507,8 @@ def _build_topic_chunks(topic: dict, categories: dict[int, str]) -> tuple[list[d
             "page_url": page_url,
         })
 
+    if quarantined:
+        log.info("Forum topic %s: quarantined %d post(s)", tid, quarantined)
     return chunks, file_paths, local_files
 
 

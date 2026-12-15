@@ -27,6 +27,7 @@ _DATA_PATHS = {
     "LAST_INGEST_FILE": ".last_ingest",
     "FEEDBACK_FILE": "feedback.jsonl",
     "STATE_FILE": ".last_ingest_community.json",
+    "QUARANTINE_FILE": "quarantine.jsonl",
 }
 
 
