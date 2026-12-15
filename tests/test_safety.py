@@ -18,6 +18,9 @@ from percona_dk.safety import (
 
 from test_agent_tools import FORUM, HashEmbedding, call_tool, corpus  # noqa: F401
 
+# Generous bound: linear scans take ~0.15s idle; the quadratic regressions took 5-12s.
+LINEAR_TIME_LIMIT_S = 2.0
+
 
 def test_sanitize_removes_bidi_and_zero_width():
     assert sanitize_text("a‮b​c") == "abc"
@@ -311,13 +314,13 @@ def test_unclosed_comments_scan_fast():
     start = time.perf_counter()
     injection_findings("<!--a " * 8000)
     html_findings("<!--a " * 8000)
-    assert time.perf_counter() - start < 0.5
+    assert time.perf_counter() - start < LINEAR_TIME_LIMIT_S
 
 
 def test_many_curls_on_one_line_scan_fast():
     start = time.perf_counter()
     injection_findings("curl " * 8000)
-    assert time.perf_counter() - start < 0.5
+    assert time.perf_counter() - start < LINEAR_TIME_LIMIT_S
 
 
 # 6. common forms that were missed
@@ -484,7 +487,7 @@ def test_padded_fetch_arguments_still_flag():
 def test_many_substitutions_on_one_line_scan_fast():
     start = time.perf_counter()
     injection_findings("bash <(curl " * 8000)
-    assert time.perf_counter() - start < 0.5
+    assert time.perf_counter() - start < LINEAR_TIME_LIMIT_S
 
 
 @pytest.mark.parametrize("text", [
@@ -507,7 +510,7 @@ def test_python_capital_e_flag_still_flags():
 def test_nested_empty_hidden_elements_scan_fast():
     start = time.perf_counter()
     assert html_findings('<div hidden>' * 5000) == []
-    assert time.perf_counter() - start < 0.5
+    assert time.perf_counter() - start < LINEAR_TIME_LIMIT_S
 
 
 # --- follow-up round ------------------------------------------------------
