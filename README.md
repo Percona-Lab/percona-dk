@@ -320,6 +320,36 @@ Use cases this unlocks:
 
 If you just want the default single-user experience, stick with the stdio install from the Quick Start -- no flags needed.
 
+## Running as a public endpoint
+
+These settings matter when the HTTP MCP server or the REST API is reachable by anyone. Local stdio use is unaffected: calls with no HTTP request are never rate-limited.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DK_HASH_SECRET` | random per process | HMAC secret for the per-day client-IP hash used as a rate-limit key. The hash is pseudonymous: anyone with the secret can recompute it for a known IP. |
+| `DK_MAX_CONCURRENT` | `4` | Searches that may run at once. A search that finds no free slot gets "busy" (REST: 429 with `Retry-After`). |
+| `DK_SEARCH_TIMEOUT_S` | `10` | Seconds a caller waits for a search (REST: 504 after that). |
+| `DK_CLIENT_RATE_PER_MIN` | `120` | Search and document calls per client per minute (REST: 429 with `Retry-After`). Feedback is fixed at 5 per client per hour. |
+| `DK_TRUST_PROXY_HEADERS` | off | `1`/`true`/`yes`/`on`: take the client IP from `CF-Connecting-IP`, else the right-most `X-Forwarded-For` entry. Off: use the socket peer address only. |
+
+- **Limits and the search pool are per process.** Run one worker; N workers means N times every limit.
+- **Set `DK_HASH_SECRET`.** Without it the hashes change on every restart and differ between processes.
+- **Set `DK_TRUST_PROXY_HEADERS=1` only when the origin is reachable solely through your proxy** (for example Cloudflare, then nginx). Otherwise any client can send a forged header and pick its own rate-limit key. nginx must set the headers itself from the verified address, not pass the client's on:
+
+  ```nginx
+  set_real_ip_from <each Cloudflare IP range>;
+  real_ip_header CF-Connecting-IP;
+
+  location / {
+      proxy_set_header CF-Connecting-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $remote_addr;
+      proxy_pass http://127.0.0.1:8402;
+  }
+  ```
+
+- **Bind to loopback behind the proxy:** `percona-dk-mcp --transport streamable-http --host 127.0.0.1 --port 8402`, `percona-dk-server --host 127.0.0.1 --port 8000`.
+- **Logs.** percona-dk turns off uvicorn access logs and logs only query lengths and truncated IPs. nginx's default `access_log` still records `GET /search?q=...` and full client IPs: use a `log_format` without `$args`, `$request_uri` or `$request` (use `$uri`) and without full `$remote_addr`, or turn the access log off. If you start the apps with the `uvicorn` CLI instead of the entry points, pass `--no-access-log`.
+
 ## Search tuning
 
 Search defaults can be overridden in `.env`:
