@@ -50,6 +50,8 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import Literal
+from urllib.parse import quote
 
 import requests
 from fastmcp import FastMCP
@@ -188,7 +190,12 @@ mcp = FastMCP(
 
 
 @mcp.tool()
-def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) -> str:
+def search_percona_docs(
+    query: str,
+    top_k: int = 5,
+    version: str | None = None,
+    source: Literal["auto", "docs", "community", "all"] = "auto",
+) -> str:
     """Semantic search across Percona docs, blog, and forum threads.
 
     This tool searches a single combined corpus that includes:
@@ -222,23 +229,35 @@ def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) 
         version: Optional product version to scope results to. Indexed
                  versions include:
                    - PS / PXC / PXB / PDMySQL: "9.7", "8.4", "8.0"
-                   - PSMDB: "8.0", "7.0", "6.0"
-                   - PostgreSQL distribution: "17", "16"
+                   - PSMDB: "8.3", "8.0", "7.0"
+                   - PostgreSQL distribution: "18", "17", "16"
                  Operator docs (k8sps/k8spxc/k8spsmdb/k8spg), PMM, PBM,
                  Toolkit, Valkey, pg_tde, pgsm, everest, etc. are
                  single-branch and ignore the version arg.
 
                  NOT indexed: PXB 2.4 (EOL), PS 5.7 (EOL), MongoDB 5.0.
 
-                 When provided, only chunks tagged with that version -
-                 plus version-agnostic content (community blog/forum,
-                 single-branch repos) - are returned. If a query
+                 When provided, source="docs" returns only that
+                 version's docs plus unversioned docs (single-branch
+                 repos). With the default source="auto", community
+                 posts are also included but ranked below docs; with
+                 source="all", every chunk of that version or
+                 unversioned is returned as before. If a query
                  mentions a specific version (e.g. "PXB 8.0.35 release
                  notes"), pass version="8.0" so retrieval is scoped to
                  the right release branch.
+        source: Which content to search. One of:
+                 - "auto" (default): official docs first, with forum and
+                   blog posts mixed in but ranked slightly lower.
+                 - "docs": official Percona documentation only.
+                 - "community": forum threads and community blog only
+                   (the version argument is ignored).
+                 - "all": docs and community with no ranking preference.
+                 The version filter applies to docs; community content
+                 is not versioned.
     """
     top_k = max(1, min(int(top_k), 20))
-    payload: dict = {"query": query, "top_k": top_k}
+    payload: dict = {"query": query, "top_k": top_k, "source": source}
     if version:
         payload["version"] = version
     data, error = _call_backend("POST", "/search", json=payload)
@@ -273,7 +292,7 @@ def get_percona_doc(
     Repos:
       - Multi-version (require `version`): psmysql-docs, pxc-docs,
         pxb-docs, pdmysql-docs, psmdb-docs, postgresql-docs.
-      - Single-branch (ignore `version`): pmm-doc, pbm-docs, k8sps-docs,
+      - Single-branch (ignore `version`): pmm, pbm-docs, k8sps-docs,
         k8spxc-docs, k8spsmdb-docs, k8spg-docs, percona-toolkit, pg_tde,
         pgsm-docs, pcsm-docs, percona-valkey-doc, ps-binlog-server-docs,
         proxysql-admin-tool-doc, pmm_dump_docs, repo-config-docs,
@@ -327,6 +346,26 @@ def get_percona_doc(
         # Backend predates paging and sent the whole page; page it here.
         return paginate(content, max_chars=max_chars, offset=offset)
     return content
+
+
+@mcp.tool()
+def list_versions(product: str) -> str:
+    """List a Percona product's versions (latest, supported or EOL, from
+    docs.percona.com) and whether the Percona DK server has each one indexed.
+
+    Args:
+        product: Repo slug, short name or product name, e.g.
+            "percona-server", "psmysql-docs", "pxb", "percona/pxb-docs".
+            An unknown product returns the list of known products.
+
+    Returns:
+        A Markdown table: Version | Status | Indexed in DK.
+    """
+    data, error = _call_backend("GET", f"/versions/{quote(product.strip(), safe='')}")
+    if error:
+        return error
+    from percona_dk.lifecycle import render_markdown
+    return render_markdown(data)
 
 
 @mcp.tool()

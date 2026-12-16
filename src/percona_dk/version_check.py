@@ -7,10 +7,12 @@ import logging
 import urllib.request
 import json
 
+from percona_dk import __version__
+
 log = logging.getLogger(__name__)
 
 REPO = "Percona-Lab/percona-dk"
-LOCAL_VERSION = "0.2.0"
+LOCAL_VERSION = __version__
 
 
 def check_for_update() -> str | None:

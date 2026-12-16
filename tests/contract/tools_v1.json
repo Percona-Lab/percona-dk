@@ -1,0 +1,177 @@
+[
+  {
+    "inputSchema": {
+      "properties": {
+        "max_chars": {
+          "default": 30000,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "type": "integer"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "repo": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "name": "get_percona_doc"
+  },
+  {
+    "inputSchema": {
+      "properties": {
+        "category": {
+          "enum": [
+            "documentation",
+            "product",
+            "mcp_server",
+            "other"
+          ],
+          "type": "string"
+        },
+        "context": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "message": {
+          "type": "string"
+        },
+        "severity": {
+          "anyOf": [
+            {
+              "enum": [
+                "high",
+                "medium",
+                "low"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tool_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "message",
+        "category"
+      ],
+      "type": "object"
+    },
+    "name": "give_feedback"
+  },
+  {
+    "inputSchema": {
+      "properties": {
+        "product": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "product"
+      ],
+      "type": "object"
+    },
+    "name": "list_versions"
+  },
+  {
+    "inputSchema": {
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "source": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "docs",
+            "community",
+            "all"
+          ],
+          "type": "string"
+        },
+        "top_k": {
+          "default": 5,
+          "type": "integer"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "search_percona_docs"
+  }
+]

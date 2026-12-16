@@ -85,6 +85,40 @@ percona-dk works with any AI tool that supports MCP or HTTP APIs:
 
 > **LLM compatibility:** MCP is a protocol, not a model feature. Any LLM with tool/function-calling support works, including Claude, GPT-4o, Gemini, Qwen, Llama (via Ollama), Mistral, and others. Reasoning-only models without tool-calling support are not compatible.
 
+## Use the hosted server (no install)
+
+Percona runs percona-dk at `https://docs-mcp.percona.com/mcp` (streamable HTTP). There's no install and no API key. Until the public launch, the endpoint answers only on the Percona VPN.
+
+**Claude Code:**
+
+```bash
+claude mcp add --transport http percona-dk https://docs-mcp.percona.com/mcp
+```
+
+**Claude Desktop / claude.ai:** Settings → Connectors → Add custom connector, then enter the URL `https://docs-mcp.percona.com/mcp`.
+
+**Cursor**, in `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
+
+```json
+{
+  "mcpServers": {
+    "percona-dk": { "url": "https://docs-mcp.percona.com/mcp" }
+  }
+}
+```
+
+**VS Code (GitHub Copilot)**, in `.vscode/mcp.json`, then use Agent Mode:
+
+```json
+{
+  "servers": {
+    "percona-dk": { "type": "http", "url": "https://docs-mcp.percona.com/mcp" }
+  }
+}
+```
+
+The hosted server has the same four tools as a local install. The tool interface is versioned: within v1, changes are additive only (see [CHANGELOG.md](CHANGELOG.md)). For offline use, a private index or your own doc repos, use the local install below.
+
 ## Quick start
 
 **macOS / Linux:**
@@ -197,7 +231,7 @@ The installer lets you choose which stacks to index. All repos are public Percon
 | **Kubernetes Operators** | `percona/k8spsmdb-docs` | Operator for MongoDB |
 | **Kubernetes Operators** | `percona/k8spg-docs` | Operator for PostgreSQL |
 | **OpenEverest** | `openeverest/everest-doc` | OpenEverest DBaaS Platform |
-| **Tools and PMM** | `percona/pmm-doc` | Percona Monitoring and Management |
+| **Tools and PMM** | `percona/pmm` | Percona Monitoring and Management (PMM 3) |
 | **Tools and PMM** | `percona/pmm_dump_docs` | PMM Dump |
 | **Tools and PMM** | `percona/proxysql-admin-tool-doc` | ProxySQL Admin Tool |
 | **Tools and PMM** | `percona/percona-toolkit` | Percona Toolkit (RST docs) |
@@ -319,6 +353,19 @@ Use cases this unlocks:
 - **Custom connectors** -- any client that adds an MCP server by URL can connect, subject to the reachability rules above (direct-connect clients work on any address they can reach; native Claude connectors need a public URL).
 
 If you just want the default single-user experience, stick with the stdio install from the Quick Start -- no flags needed.
+
+## Search tuning
+
+Search defaults can be overridden in `.env`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HYBRID` | on | Dense vectors plus FTS5 keyword search, fused with RRF. `0`/`false`/`no`/`off` turns it off; `1`/`true`/`yes`/`on` keeps it on; any other value keeps it on and logs a warning. Only runs when the keyword index exists, otherwise search is dense-only. |
+| `COMMUNITY_PENALTY` | `0.08` | Rank penalty applied to forum and blog hits against docs when searching all sources. |
+| `COMMUNITY_RRF_WEIGHT` | `0.7` | Factor on community lists in the hybrid fusion. |
+| `RERANKER` | `none` | Optional fastembed cross-encoder (needs the `quality` extra). |
+
+On the 100-question golden set over the full 82k-chunk index, recall@3 went from 0.49 (dense only, penalty 0.05) to 0.62 (hybrid, penalty 0.08) at p95 ~1.6 s. The reranker stays off by default: p95 reached 5.3 s and it lowered recall on top of hybrid. Trade-off: the golden set scores docs pages only, so forum and blog hits are under-valued; community still appears in the top 10 for 75 of 100 questions.
 
 ## Keeping docs up to date
 

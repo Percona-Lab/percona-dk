@@ -4,11 +4,17 @@ Smoke tests for the Percona-DK API server.
 Run: python -m pytest tests/test_api.py -v
 """
 
+import pytest
 from fastapi.testclient import TestClient
 
-from percona_dk.server import app
+from percona_dk.server import CHROMA_DIR, app
 
 client = TestClient(app)
+
+pytestmark = pytest.mark.skipif(
+    not (CHROMA_DIR / "chroma.sqlite3").exists(),
+    reason="needs an ingested index (run percona-dk-ingest first)",
+)
 
 
 def test_health_endpoint():
