@@ -86,17 +86,16 @@ _ready_lock = threading.Lock()
 def _connect() -> sqlite3.Connection:
     """Open METRICS_DB; on first use in this process create it, mode 0600."""
     path = str(METRICS_DB)
-    conn = sqlite3.connect(path, timeout=DB_TIMEOUT_S)
-    if path not in _ready_dbs:
+    if path not in _ready_dbs or not os.path.exists(path):
         with _ready_lock:
-            if path not in _ready_dbs:
-                # Query text lives here: owner-only. WAL/SHM files inherit it.
-                os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
-                os.chmod(path, 0o600)
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.executescript(_SCHEMA)
-                _ready_dbs.add(path)
-    return conn
+            # Query text lives here: owner-only. WAL/SHM files inherit it.
+            os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+            os.chmod(path, 0o600)
+            with closing(sqlite3.connect(path, timeout=DB_TIMEOUT_S)) as setup:
+                setup.execute("PRAGMA journal_mode=WAL")
+                setup.executescript(_SCHEMA)
+            _ready_dbs.add(path)
+    return sqlite3.connect(path, timeout=DB_TIMEOUT_S)
 
 
 def normalize_client_name(name: str | None) -> str | None:

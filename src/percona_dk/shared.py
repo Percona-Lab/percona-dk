@@ -247,7 +247,10 @@ REDACTED = "[redacted]"
 _SCRUB_INPUT_CHARS = 4 * FEEDBACK_MAX_CHARS
 _TOOL_NAME_MAX_CHARS = 100
 _OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
-_KEY_WORDS = r"(?:password|passwd|pwd|secret|token|api[_-]?key)"
+_KEY_WORDS = r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)"
+# A key word may be followed only by these, so DB_PASSWORD and secret_key
+# match but password_lifetime, max_tokens and tokenizer do not.
+_KEY_SUFFIX = r"(?:[_-]?(?:key|id|hash|value))?"
 # Applied in order. Each pattern targets a secret shape that agents might
 # paste from a user's environment; ordinary doc text (key=value settings,
 # versions, docs URLs) must pass through unchanged. Every repetition that
@@ -257,11 +260,15 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}-----"
                 r"(?:.{0,8000}?-----END [A-Z0-9 ]{1,40}-----|.*)", re.S), REDACTED),
     (re.compile(r"\b([a-z][a-z0-9+.-]{0,31}://)[^/\s@]{1,256}@", re.I), rf"\1{REDACTED}@"),
-    (re.compile(r"\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}", re.I), rf"\1 {REDACTED}"),
+    (re.compile(r"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{8,}", re.I), f"Bearer {REDACTED}"),
+    # Basic credentials are base64: require a digit, +, / or = so prose
+    # ("Basic authentication") is left alone.
+    (re.compile(r"\bBasic[ \t]+(?=[A-Za-z]{0,512}[0-9+/=])[A-Za-z0-9+/]{8,512}={0,2}", re.I),
+     f"Basic {REDACTED}"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), REDACTED),
-    # NAME=value, NAME: value, "name": "value", where NAME contains a key
+    # NAME=value, NAME: value, "name": "value", where NAME ends in a key
     # word: DB_PASSWORD, access_token, client_secret, MYSQL_PWD, api-key.
-    (re.compile(rf"(?<![A-Za-z0-9])([A-Za-z0-9_.-]{{0,40}}{_KEY_WORDS}[A-Za-z0-9_.-]{{0,40}})"
+    (re.compile(rf"(?<![A-Za-z0-9])([A-Za-z0-9_.-]{{0,40}}{_KEY_WORDS}{_KEY_SUFFIX})"
                 r"([\"']?[ \t]*[=:][ \t]*)"
                 r"(\"[^\"\n]{0,512}\"|'[^'\n]{0,512}'|[^\s,;}\"']{1,512})", re.I),
      rf"\1\2{REDACTED}"),
@@ -359,7 +366,11 @@ def purge_feedback(feedback_file: Path, now: datetime,
     with _feedback_locked(feedback_file):
         # surrogateescape round-trips any bytes that aren't valid UTF-8.
         text = feedback_file.read_text(encoding="utf-8", errors="surrogateescape")
-        lines = text.splitlines()
+        # Split on "\n" only: entries may hold U+2028 and other characters
+        # that str.splitlines() would also split on.
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
         kept = [ln for ln in lines if (t := _entry_time(ln)) is None or t >= cutoff]
         removed = len(lines) - len(kept)
         if removed:

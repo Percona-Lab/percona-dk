@@ -200,3 +200,26 @@ def test_purge_keeps_file_mode_and_undecodable_bytes(tmp_path):
     assert purge_feedback(f, NOW) == 1
     assert f.read_bytes() == b"\xff\xfe raw\n"
     assert f.stat().st_mode & 0o777 == 0o600
+
+
+def test_purge_handles_unicode_line_separators(tmp_path):
+    f = tmp_path / "feedback.jsonl"
+    append_feedback(f, "a b c\x85d", "other")
+    later = datetime.now(timezone.utc) + timedelta(days=200)
+    assert purge_feedback(f, later) == 1
+    assert f.read_text() == ""
+
+
+@pytest.mark.parametrize("text", [
+    "validate_password.policy=MEDIUM",
+    "password_lifetime=0",
+    "default_password_lifetime = 0",
+    "max_tokens=100",
+    "token_bucket=10",
+    "tokenizer: simple",
+    "secret_manager: vault",
+    "Basic authentication is used",
+    "the Basic configuration here",
+])
+def test_scrub_keeps_config_and_prose(text):
+    assert scrub_secrets(text) == text
