@@ -357,7 +357,7 @@ These settings matter when the HTTP MCP server or the REST API is reachable by a
 
 ### Usage metrics and retention
 
-Each call that passes the rate limit adds one row to `$DATA_DIR/metrics.db` (SQLite): the tool, the client's self-reported name (MCP `clientInfo`, or `rest`), result count, top score, latency, CPU time, query length, top repo, and a client id. The client id is a keyed hash (`DK_HASH_SECRET`) of the ISO week and the truncated IP (/24 IPv4, /48 IPv6), so repeat use within a week can be counted while no full IP is stored and clients can't be linked across weeks. Raw query text goes only to a separate `queries` table.
+Each call that passes the rate limit adds one row to `$DATA_DIR/metrics.db` (SQLite): the tool, the client's self-reported name (MCP `clientInfo`, or `rest`), result count, top score, latency, CPU time, query length, top repo, and a client id. The client id is a keyed hash (`DK_HASH_SECRET`) of the ISO week and the truncated IP (/24 IPv4, /48 IPv6), so repeat use within a week can be counted while no full IP is stored and clients can't be linked across weeks. Raw query text goes only to a separate `queries` table. `metrics.db` is created with mode 0600. Client names that aren't short plain text are stored as `other`.
 
 | Data | Kept |
 |---|---|
@@ -365,9 +365,9 @@ Each call that passes the rate limit adds one row to `$DATA_DIR/metrics.db` (SQL
 | Usage events (`metrics.db`, `events`) | 400 days |
 | Feedback (`feedback.jsonl`) | 90 days |
 
-The HTTP servers purge expired rows once a day; `percona-dk-report` also purges after printing. Feedback `message` and `context` are scrubbed of passwords, tokens, API keys, AWS key ids, URI credentials, PEM blocks and IPv4 addresses, then clipped to 2,000 characters.
+The HTTP servers purge expired rows once a day; `percona-dk-report` also purges after printing. Feedback `message`, `context` and `tool_name` are scrubbed of secret assignments (any name containing password, passwd, pwd, secret, token or api key, as `NAME=value`, `NAME: value` or JSON), Bearer and Basic credentials, AWS key ids, URI credentials, PEM blocks and IPv4 addresses, then clipped to 2,000 characters (100 for `tool_name`). Appends and purges of `feedback.jsonl` take a file lock, so the MCP and REST servers can share one `DATA_DIR`.
 
-Weekly report (Markdown, or `--json`): unique clients, repeat rate, client mix, calls per tool, zero-result and low-score (top score < 0.35) search rates, top repos and CPU seconds.
+Weekly report (Markdown, or `--json`). Calls with no client id (stdio, or no IP) are counted separately and left out of unique clients and repeat rate. Client ids rotate each ISO week, so over more than 7 days a client counts once per week seen. Behind a proxy, set `DK_TRUST_PROXY_HEADERS=1`, or every user shares the proxy's id. The report shows unique clients, repeat rate, client mix, calls per tool, zero-result and low-score (top score < 0.35) search rates, top repos and CPU seconds.
 
 ```bash
 percona-dk-report --days 7

@@ -372,14 +372,17 @@ def _client_name(ctx: Context | None) -> str | None:
 def _record(ctx: Context | None, tool: str, started: float, *, results: int,
             top_score: float | None = None, cpu_ms: int = 0,
             query: str | None = None, top_repo: str | None = None) -> None:
-    """One metrics event for a tool call that passed the rate limit."""
-    headers, peer = request_context()
-    metrics.record(
-        tool, client=metrics_client(headers, peer), client_name=_client_name(ctx),
-        results=results, top_score=top_score,
-        latency_ms=int((time.monotonic() - started) * 1000), cpu_ms=cpu_ms,
-        query=query, top_repo=top_repo,
-    )
+    """One metrics event for a tool call that passed the rate limit. Never raises."""
+    try:
+        headers, peer = request_context()
+        metrics.record(
+            tool, client=metrics_client(headers, peer), client_name=_client_name(ctx),
+            results=results, top_score=top_score,
+            latency_ms=int((time.monotonic() - started) * 1000), cpu_ms=cpu_ms,
+            query=query, top_repo=top_repo,
+        )
+    except Exception as exc:  # noqa: BLE001 - metrics must never fail a call
+        log.warning("metrics: could not build %s event: %s", tool, type(exc).__name__)
 
 
 @mcp.tool()

@@ -20,6 +20,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -40,6 +41,11 @@ QUERY_RETENTION_DAYS = 30
 EVENT_RETENTION_DAYS = 400
 LOW_SCORE = 0.35
 SEARCH_TOOL = "search_percona_docs"
+DB_TIMEOUT_S = 1.0  # a busy DB drops the event rather than stall the call
+# Ids that don't identify a client: no HTTP request, or no IP.
+UNATTRIBUTED = frozenset({"local", "anon"})
+# clientInfo.name is free text from the client: keep only short plain names.
+_CLIENT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/()+-]{0,39}")
 
 
 def _data_dir() -> Path:
@@ -73,13 +79,31 @@ CREATE INDEX IF NOT EXISTS queries_ts ON queries(ts);
 _purge_thread: threading.Thread | None = None
 _purge_stop = threading.Event()
 _purge_lock = threading.Lock()
+_ready_dbs: set[str] = set()  # DB paths whose schema this process created
+_ready_lock = threading.Lock()
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(METRICS_DB, timeout=5)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript(_SCHEMA)
+    """Open METRICS_DB; on first use in this process create it, mode 0600."""
+    path = str(METRICS_DB)
+    conn = sqlite3.connect(path, timeout=DB_TIMEOUT_S)
+    if path not in _ready_dbs:
+        with _ready_lock:
+            if path not in _ready_dbs:
+                # Query text lives here: owner-only. WAL/SHM files inherit it.
+                os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+                os.chmod(path, 0o600)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(_SCHEMA)
+                _ready_dbs.add(path)
     return conn
+
+
+def normalize_client_name(name: str | None) -> str | None:
+    """A short plain client name, "other" for anything else, None if absent."""
+    if not name:
+        return None
+    return name if _CLIENT_NAME_RE.fullmatch(name) else "other"
 
 
 # ---------------------------------------------------------------------------
@@ -91,9 +115,10 @@ def record(tool: str, *, client: str, client_name: str | None, results: int,
            query: str | None, top_repo: str | None,
            now: float | None = None) -> None:
     """Store one call. Never raises; on failure logs a WARNING (no query text)."""
-    ts = time.time() if now is None else now
-    day = datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
     try:
+        ts = time.time() if now is None else now
+        day = datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+        client_name = normalize_client_name(client_name)
         METRICS_DB.parent.mkdir(parents=True, exist_ok=True)
         with closing(_connect()) as conn, conn:
             conn.execute(
@@ -178,27 +203,30 @@ def report(days: int, now: float) -> dict:
     """Aggregates over the last `days` days. A missing DB gives zeros."""
     rows: list[tuple] = []
     if METRICS_DB.exists():
-        with closing(sqlite3.connect(METRICS_DB)) as conn:
-            try:
+        try:
+            with closing(sqlite3.connect(METRICS_DB, timeout=DB_TIMEOUT_S)) as conn:
                 rows = conn.execute(
                     "SELECT day, client, client_name, tool, results, top_score,"
                     " cpu_ms, top_repo FROM events WHERE ts >= ? AND ts <= ?",
                     (now - days * DAY_S, now),
                 ).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
+        except sqlite3.Error as exc:
+            log.warning("metrics: could not read %s: %s", METRICS_DB, type(exc).__name__)
     return _aggregate(rows, days)
 
 
 def _aggregate(rows: list[tuple], days: int) -> dict:
     days_by_client: dict[str, set[str]] = {}
     name_by_client: dict[str, str] = {}
-    searches = zero = low = cpu_ms = 0
+    searches = zero = low = cpu_ms = unattributed = 0
     tools: Counter = Counter()
     repos: Counter = Counter()
     for day, client, name, tool, results, top_score, cpu, top_repo in rows:
-        days_by_client.setdefault(client, set()).add(day)
-        name_by_client.setdefault(client, name or "unknown")
+        if client in UNATTRIBUTED:
+            unattributed += 1
+        else:
+            days_by_client.setdefault(client, set()).add(day)
+            name_by_client.setdefault(client, name or "unknown")
         tools[tool] += 1
         cpu_ms += cpu or 0
         if top_repo:
@@ -213,6 +241,7 @@ def _aggregate(rows: list[tuple], days: int) -> dict:
         "days": days,
         "unique_clients": unique,
         "repeat_rate": _rate(repeat, unique),
+        "unattributed_calls": unattributed,
         "client_mix": dict(Counter(name_by_client.values()).most_common()),
         "calls_per_tool": dict(tools.most_common()),
         "zero_result_rate": _rate(zero, searches),
@@ -240,8 +269,13 @@ def render_markdown(out: dict) -> str:
         "",
         f"- Unique clients: {out['unique_clients']}",
         f"- Repeat rate (seen on 2+ days): {_pct(out['repeat_rate'])}",
+        f"- Calls with no client id (stdio or no IP): {out['unattributed_calls']}",
         f"- Zero-result searches: {_pct(out['zero_result_rate'])}",
-        f"- Low-score searches (top score < {LOW_SCORE}): {_pct(out['low_score_rate'])}",
+        f"- Low-score searches (results, but top score < {LOW_SCORE}): "
+        f"{_pct(out['low_score_rate'])}",
+        "",
+        "Client ids rotate each ISO week, so over more than 7 days one client"
+        " counts once per week it was seen.",
         f"- CPU seconds: {out['cpu_seconds']}",
     ]
     lines += _counts("Client mix", out["client_mix"])

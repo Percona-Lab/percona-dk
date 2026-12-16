@@ -273,3 +273,54 @@ def test_metrics_client_defaults_to_today():
     today = datetime.now(timezone.utc).date()
     assert privacy.metrics_client({}, "203.0.113.5") == privacy.metrics_client(
         {}, "203.0.113.5", today=today)
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups
+# ---------------------------------------------------------------------------
+
+def test_client_name_is_normalised():
+    _event(NOW - DAY, "w:a", client_name="claude-code")
+    _event(NOW - DAY, "w:b", client_name="x | y\n## heading")
+    _event(NOW - DAY, "w:c", client_name="n" * 500)
+    names = sorted(r[0] for r in _rows("SELECT client_name FROM events"))
+    assert names == ["claude-code", "other", "other"]
+
+
+def test_local_and_anon_are_not_counted_as_clients():
+    _event(NOW - 2 * DAY, "local")
+    _event(NOW - DAY, "local")
+    _event(NOW - DAY, "anon")
+    _event(NOW - DAY, "w:a")
+    out = metrics.report(7, NOW)
+    assert out["unique_clients"] == 1 and out["repeat_rate"] == 0.0
+    assert out["unattributed_calls"] == 3
+    assert sum(out["calls_per_tool"].values()) == 4
+
+
+def test_metrics_failure_never_breaks_a_tool_call(corpus, monkeypatch):  # noqa: F811
+    def boom(*a, **kw):
+        raise RuntimeError("metrics broke")
+    monkeypatch.setattr(mcp_server, "metrics_client", boom)
+    out = call_tool("search_percona_docs", query="xtrabackup backup overview", top_k=1)
+    assert "xtrabackup" in out.lower()
+
+
+def test_rest_metrics_failure_never_breaks_a_request(corpus, monkeypatch):  # noqa: F811
+    def boom(*a, **kw):
+        raise RuntimeError("metrics broke")
+    monkeypatch.setattr(server, "metrics_client", boom)
+    c = TestClient(server.app)
+    assert c.get("/search", params={"q": "xtrabackup", "top_k": 1}).status_code == 200
+
+
+def test_metrics_db_is_private():
+    _event(NOW - DAY, "w:a")
+    assert metrics.METRICS_DB.stat().st_mode & 0o777 == 0o600
+
+
+def test_report_on_unreadable_db_is_empty(tmp_path, monkeypatch):
+    bad = tmp_path / "metrics.db"
+    bad.write_bytes(b"not a database" * 100)
+    monkeypatch.setattr(metrics, "METRICS_DB", bad)
+    assert metrics.report(7, NOW)["unique_clients"] == 0

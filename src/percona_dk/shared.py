@@ -12,11 +12,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Callable, Iterator, Literal
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 if TYPE_CHECKING:
     import chromadb
@@ -235,23 +242,38 @@ FEEDBACK_RETENTION_DAYS = 90
 _feedback_lock = threading.Lock()
 
 REDACTED = "[redacted]"
+# Scrubbing runs on at most this many characters per field, before the
+# final clip, so a huge request can't make the regexes slow.
+_SCRUB_INPUT_CHARS = 4 * FEEDBACK_MAX_CHARS
+_TOOL_NAME_MAX_CHARS = 100
 _OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+_KEY_WORDS = r"(?:password|passwd|pwd|secret|token|api[_-]?key)"
 # Applied in order. Each pattern targets a secret shape that agents might
 # paste from a user's environment; ordinary doc text (key=value settings,
-# versions, docs URLs) must pass through unchanged.
+# versions, docs URLs) must pass through unchanged. Every repetition that
+# can backtrack is bounded, so the cost stays linear in the input.
 _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.S), REDACTED),
-    (re.compile(r"\b([a-z][a-z0-9+.-]*://)[^/\s@]+@", re.I), rf"\1{REDACTED}@"),
-    (re.compile(r"\bBearer\s+\S+", re.I), f"Bearer {REDACTED}"),
+    # PEM block, up to its END line or, if cut off, to the end of the text.
+    (re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}-----"
+                r"(?:.{0,8000}?-----END [A-Z0-9 ]{1,40}-----|.*)", re.S), REDACTED),
+    (re.compile(r"\b([a-z][a-z0-9+.-]{0,31}://)[^/\s@]{1,256}@", re.I), rf"\1{REDACTED}@"),
+    (re.compile(r"\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}", re.I), rf"\1 {REDACTED}"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), REDACTED),
-    (re.compile(r"\b(password|passwd|pwd|secret|token|api[_-]?key)(\s*[=:]\s*)"
-                r"(\"[^\"]*\"|'[^']*'|\S+)", re.I), rf"\1\2{REDACTED}"),
+    # NAME=value, NAME: value, "name": "value", where NAME contains a key
+    # word: DB_PASSWORD, access_token, client_secret, MYSQL_PWD, api-key.
+    (re.compile(rf"(?<![A-Za-z0-9])([A-Za-z0-9_.-]{{0,40}}{_KEY_WORDS}[A-Za-z0-9_.-]{{0,40}})"
+                r"([\"']?[ \t]*[=:][ \t]*)"
+                r"(\"[^\"\n]{0,512}\"|'[^'\n]{0,512}'|[^\s,;}\"']{1,512})", re.I),
+     rf"\1\2{REDACTED}"),
     (re.compile(rf"(?<![\d.]){_OCTET}(?:\.{_OCTET}){{3}}(?!\.?\d)"), REDACTED),
 ]
 
 
 def scrub_secrets(text: str) -> str:
-    """Replace passwords, tokens, keys, URI credentials, PEM blocks and IPv4s."""
+    """Replace passwords, tokens, keys, URI credentials, PEM blocks and IPv4s.
+
+    Callers with untrusted input should cut it first (append_feedback does).
+    """
     for pattern, repl in _SECRET_PATTERNS:
         text = pattern.sub(repl, text)
     return text
@@ -269,26 +291,51 @@ def append_feedback(
 
     Used by the `give_feedback` MCP tool and by `POST /feedback`, so both
     write the same format. Returns the entry written (with its short
-    `id`). `message` and `context` are scrubbed of secrets, then clipped
-    to FEEDBACK_MAX_CHARS. Raises OSError if the file can't be written.
+    `id`). `message`, `context` and `tool_name` are scrubbed of secrets,
+    then clipped (FEEDBACK_MAX_CHARS; 100 for tool_name). Raises OSError
+    if the file can't be written.
     """
-    def _clip(value: str | None) -> str | None:
-        return scrub_secrets(value)[:FEEDBACK_MAX_CHARS] if value else value
+    def _clip(value: str | None, limit: int = FEEDBACK_MAX_CHARS) -> str | None:
+        if not value:
+            return value
+        return scrub_secrets(value[:_SCRUB_INPUT_CHARS])[:limit]
 
     entry = {
         "id": uuid.uuid4().hex[:12],
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "category": category,
         "severity": severity,
-        "tool_name": tool_name,
+        "tool_name": _clip(tool_name, _TOOL_NAME_MAX_CHARS),
         "message": _clip(message),
         "context": _clip(context),
     }
-    with _feedback_lock:
-        feedback_file.parent.mkdir(parents=True, exist_ok=True)
+    with _feedback_locked(feedback_file):
         with feedback_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
+
+
+@contextmanager
+def _feedback_locked(feedback_file: Path) -> Iterator[None]:
+    """Exclusive access to the feedback file across threads and processes.
+
+    The MCP and REST servers may share one DATA_DIR, and purge rewrites the
+    file, so appends and purges take an flock on a sibling .lock file (the
+    data file itself is replaced by purge, so it can't hold the lock).
+    Without fcntl (Windows) only threads of this process are serialised.
+    """
+    with _feedback_lock:
+        feedback_file.parent.mkdir(parents=True, exist_ok=True)
+        if fcntl is None:
+            yield
+            return
+        lock_path = feedback_file.with_name(feedback_file.name + ".lock")
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _entry_time(line: str) -> datetime | None:
@@ -306,15 +353,20 @@ def purge_feedback(feedback_file: Path, now: datetime,
     Lines without a readable timestamp are kept. The file is rewritten
     atomically, and only when something was removed.
     """
+    if not feedback_file.exists():
+        return 0
     cutoff = now - timedelta(days=days)
-    with _feedback_lock:
-        if not feedback_file.exists():
-            return 0
-        lines = feedback_file.read_text(encoding="utf-8").splitlines()
+    with _feedback_locked(feedback_file):
+        # surrogateescape round-trips any bytes that aren't valid UTF-8.
+        text = feedback_file.read_text(encoding="utf-8", errors="surrogateescape")
+        lines = text.splitlines()
         kept = [ln for ln in lines if (t := _entry_time(ln)) is None or t >= cutoff]
         removed = len(lines) - len(kept)
         if removed:
-            tmp = feedback_file.with_suffix(feedback_file.suffix + ".tmp")
-            tmp.write_text("".join(ln + "\n" for ln in kept), encoding="utf-8")
+            tmp = feedback_file.with_name(feedback_file.name + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                         stat.S_IMODE(feedback_file.stat().st_mode))
+            with open(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.write("".join(ln + "\n" for ln in kept))
             os.replace(tmp, feedback_file)
     return removed

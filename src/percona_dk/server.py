@@ -282,15 +282,18 @@ def _limit_search(request: Request) -> None:
 def _record(request: Request, tool: str, started: float, *, results: int,
             top_score: float | None = None, cpu_ms: int = 0,
             query: str | None = None, top_repo: str | None = None) -> None:
-    """One metrics event for a request that passed the rate limit."""
-    headers = {k.lower(): v for k, v in request.headers.items()}
-    peer = request.client.host if request.client else None
-    metrics.record(
-        tool, client=metrics_client(headers, peer), client_name="rest",
-        results=results, top_score=top_score,
-        latency_ms=int((time.monotonic() - started) * 1000), cpu_ms=cpu_ms,
-        query=query, top_repo=top_repo,
-    )
+    """One metrics event for a request that passed the rate limit. Never raises."""
+    try:
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        peer = request.client.host if request.client else None
+        metrics.record(
+            tool, client=metrics_client(headers, peer), client_name="rest",
+            results=results, top_score=top_score,
+            latency_ms=int((time.monotonic() - started) * 1000), cpu_ms=cpu_ms,
+            query=query, top_repo=top_repo,
+        )
+    except Exception as exc:  # noqa: BLE001 - metrics must never fail a call
+        log.warning("metrics: could not build %s event: %s", tool, type(exc).__name__)
 
 
 def _record_search(request: Request, started: float, query: str,
