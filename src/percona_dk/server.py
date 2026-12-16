@@ -18,6 +18,7 @@ from fastapi import Path as PathParam
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
+from percona_dk import __version__
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, models
 from percona_dk.retrieval import (
@@ -69,7 +70,7 @@ FEEDBACK_FILE = DATA_DIR / "feedback.jsonl"
 app = FastAPI(
     title="Percona Developer Knowledge",
     description="Semantic search and retrieval API for Percona documentation",
-    version="0.2.0",
+    version=__version__,
 )
 
 _startup_time = datetime.now(timezone.utc)

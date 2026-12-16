@@ -1,6 +1,6 @@
 [project]
 name = "percona-dk"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Percona Developer Knowledge — semantic search and retrieval of Percona documentation for AI assistants and developer tools"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -41,6 +41,9 @@ dev = [
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
+
+[tool.setuptools.dynamic]
+version = {attr = "percona_dk.__version__"}
 
 [build-system]
 requires = ["setuptools>=75"]

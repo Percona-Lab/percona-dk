@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from percona_dk import __version__
 from percona_dk.lexical import LexicalIndex, lexical_path
 from percona_dk import lifecycle, models
 from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
@@ -124,6 +125,7 @@ def _maybe_refresh():
 # ---------------------------------------------------------------------------
 mcp = FastMCP(
     "Percona Developer Knowledge",
+    version=__version__,
     instructions=(
         "This server is the ground-truth Percona lookup for agents that "
         "generate or modify code. Call `search_percona_docs` BEFORE you emit "

@@ -85,6 +85,40 @@ percona-dk works with any AI tool that supports MCP or HTTP APIs:
 
 > **LLM compatibility:** MCP is a protocol, not a model feature. Any LLM with tool/function-calling support works, including Claude, GPT-4o, Gemini, Qwen, Llama (via Ollama), Mistral, and others. Reasoning-only models without tool-calling support are not compatible.
 
+## Use the hosted server (no install)
+
+Percona runs percona-dk at `https://docs-mcp.percona.com/mcp` (streamable HTTP). There's no install and no API key. Until the public launch, the endpoint answers only on the Percona VPN.
+
+**Claude Code:**
+
+```bash
+claude mcp add --transport http percona-dk https://docs-mcp.percona.com/mcp
+```
+
+**Claude Desktop / claude.ai:** Settings → Connectors → Add custom connector, then enter the URL `https://docs-mcp.percona.com/mcp`.
+
+**Cursor**, in `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
+
+```json
+{
+  "mcpServers": {
+    "percona-dk": { "url": "https://docs-mcp.percona.com/mcp" }
+  }
+}
+```
+
+**VS Code (GitHub Copilot)**, in `.vscode/mcp.json`, then use Agent Mode:
+
+```json
+{
+  "servers": {
+    "percona-dk": { "type": "http", "url": "https://docs-mcp.percona.com/mcp" }
+  }
+}
+```
+
+The hosted server has the same four tools as a local install. The tool interface is versioned: within v1, changes are additive only (see [CHANGELOG.md](CHANGELOG.md)). For offline use, a private index or your own doc repos, use the local install below.
+
 ## Quick start
 
 **macOS / Linux:**
