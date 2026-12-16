@@ -154,7 +154,7 @@ Percona doc repos (GitHub)
 
 Call again with that `offset` for the next page. Pass a larger `max_chars` to get more in one call.
 
-**Agent feedback.** `give_feedback` tells agents to report, without asking the user first, when a doc is wrong, missing, contradictory or outdated, when a product behaves differently from its docs, or when a percona-dk tool misbehaves. `category` is one of `documentation`, `product`, `mcp_server` or `other`; `severity` is optional (`high`, `medium`, `low`). The description also tells agents never to include secrets or private data (passwords, keys, tokens, hostnames, customer names, the user's own config). Each submission is appended as one JSON line, with a UTC timestamp and a short id, to `$DATA_DIR/feedback.jsonl` on the machine running the MCP server (for the remote shim, that is the shared instance). Nothing is sent anywhere else. Review it with:
+**Agent feedback.** `give_feedback` tells agents to report, without asking the user first, when a doc is wrong, missing, contradictory or outdated, when a product behaves differently from its docs, or when a percona-dk tool misbehaves. `category` is one of `documentation`, `product`, `mcp_server` or `other`; `severity` is optional (`high`, `medium`, `low`). The description also tells agents never to include secrets or private data (passwords, keys, tokens, hostnames, customer names, the user's own config). Secrets that slip through are scrubbed (see [Usage metrics and retention](#usage-metrics-and-retention)) and entries expire after 90 days. Each submission is appended as one JSON line, with a UTC timestamp and a short id, to `$DATA_DIR/feedback.jsonl` on the machine running the MCP server (for the remote shim, that is the shared instance). Nothing is sent anywhere else. Review it with:
 
 ```bash
 tail -n 20 ~/percona-dk/data/feedback.jsonl | jq .
@@ -354,6 +354,25 @@ These settings matter when the HTTP MCP server or the REST API is reachable by a
 
 - **Bind to loopback behind the proxy:** `percona-dk-mcp --transport streamable-http --host 127.0.0.1 --port 8402`, `percona-dk-server --host 127.0.0.1 --port 8000`.
 - **Logs.** percona-dk turns off uvicorn access logs and logs only query lengths and truncated IPs. nginx's default `access_log` still records `GET /search?q=...` and full client IPs: use a `log_format` without `$args`, `$request_uri` or `$request` (use `$uri`) and without full `$remote_addr`, or turn the access log off. If you start the apps with the `uvicorn` CLI instead of the entry points, pass `--no-access-log`.
+
+### Usage metrics and retention
+
+Each call that passes the rate limit adds one row to `$DATA_DIR/metrics.db` (SQLite): the tool, the client's self-reported name (MCP `clientInfo`, or `rest`), result count, top score, latency, CPU time, query length, top repo, and a client id. The client id is a keyed hash (`DK_HASH_SECRET`) of the ISO week and the truncated IP (/24 IPv4, /48 IPv6), so repeat use within a week can be counted while no full IP is stored and clients can't be linked across weeks. Raw query text goes only to a separate `queries` table.
+
+| Data | Kept |
+|---|---|
+| Query text (`metrics.db`, `queries`) | 30 days |
+| Usage events (`metrics.db`, `events`) | 400 days |
+| Feedback (`feedback.jsonl`) | 90 days |
+
+The HTTP servers purge expired rows once a day; `percona-dk-report` also purges after printing. Feedback `message` and `context` are scrubbed of passwords, tokens, API keys, AWS key ids, URI credentials, PEM blocks and IPv4 addresses, then clipped to 2,000 characters.
+
+Weekly report (Markdown, or `--json`): unique clients, repeat rate, client mix, calls per tool, zero-result and low-score (top score < 0.35) search rates, top repos and CPU seconds.
+
+```bash
+percona-dk-report --days 7
+percona-dk-report --days 30 --json
+```
 
 ## Search tuning
 
