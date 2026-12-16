@@ -71,21 +71,23 @@ def _next_ip() -> str:
 # Status counting and the pass criteria
 # ---------------------------------------------------------------------------
 
-_status: Counter = Counter()  # (request name, status class) -> count
+_status: Counter = Counter()  # (request name, "busy" | "429" | "5xx") -> count
+
+
+def _kind(text: str) -> str | None:
+    """"busy" (search pool full) or "429" (rate limit) from an error text."""
+    low = (text or "").lower()
+    if "busy" in low:
+        return "busy"
+    if "rate limit" in low or "too many" in low:
+        return "429"
+    return None
 
 
 @events.request.add_listener
-def _count(name, response, exception, **_kw):
-    if response is None:  # an event fired by mcp_call for a tool-level error
-        if name.endswith(" busy"):
-            _status[(name, "busy")] += 1
-        return
+def _count(name, response=None, exception=None, **_kw):
     code = getattr(response, "status_code", 0) or 0
-    if code == 429 and "busy" in (getattr(response, "text", "") or "").lower():
-        _status[(name, "busy")] += 1
-    elif code == 429:
-        _status[(name, "429")] += 1
-    elif code >= 500 or code == 0:
+    if code >= 500 or (exception is not None and code == 0):
         _status[(name, "5xx")] += 1
 
 
@@ -94,27 +96,35 @@ def _count_where(kind: str, scraper: bool | None = None) -> int:
         scraper is None or name.startswith(SCRAPER_PREFIX) == scraper))
 
 
-def check_criteria(classes: set[str], p95_ms: float, num_failures: int = 0) -> list[str]:
-    """Failed pass criteria for a run of the given user classes."""
-    failures = []
-    if num_failures and "ScraperUser" not in classes:
-        failures.append(f"{num_failures} requests failed (want 0; see the error report)")
-    errors = _count_where("5xx")
+def check_criteria(classes: set[str], *, p95_ms: float, requests: int,
+                   failures: int, exceptions: int) -> list[str]:
+    """Failed pass criteria for a run of the given user classes.
+
+    `failures` counts every failed request: the scraper's 404s and 429s are
+    marked as successes, so any failure, by anyone, fails the run.
+    """
+    out = []
+    if not requests:
+        out.append("no requests were made (wrong class name, or the host is unreachable)")
+    if exceptions:
+        out.append(f"{exceptions} uncaught exceptions in tasks or handlers (see the log)")
+    if failures:
+        out.append(f"{failures} requests failed (want 0; see the error report)")
     busy = _count_where("busy")
     if busy:
-        failures.append(f"{busy} requests were refused as busy (search pool full); "
-                        "rerun with a higher DK_MAX_CONCURRENT or fewer users")
-    if classes & {"SteadyUser", "SpikeUser"} and errors:
-        failures.append(f"{errors} responses were 5xx or connection errors (want 0)")
-    if "SteadyUser" in classes and p95_ms >= STEADY_P95_MS:
-        failures.append(f"p95 is {p95_ms:.0f} ms (want < {STEADY_P95_MS} ms)")
-    if "ScraperUser" in classes:
-        if not _count_where("429", scraper=True):
-            failures.append("the scraper never got a 429 (rate limit not reached)")
-        others = _count_where("429", scraper=False)
-        if others:
-            failures.append(f"{others} 429s went to users other than the scraper (want 0)")
-    return failures
+        out.append(f"of which {busy} were refused as busy (search pool full): "
+                   "raise DK_MAX_CONCURRENT or use fewer users")
+    others_429 = _count_where("429", scraper=False)
+    if others_429:
+        out.append(f"of which {others_429} were rate limits on users other than the scraper")
+    errors = _count_where("5xx")
+    if errors:
+        out.append(f"{errors} responses were 5xx or connection errors (want 0)")
+    if classes & {"SteadyUser", "SpikeUser"} and p95_ms >= STEADY_P95_MS:
+        out.append(f"p95 is {p95_ms:.0f} ms (want < {STEADY_P95_MS} ms)")
+    if "ScraperUser" in classes and not _count_where("429", scraper=True):
+        out.append("the scraper never got a 429 (rate limit not reached)")
+    return out
 
 
 def _p95_without_scraper(stats) -> float:
@@ -129,16 +139,20 @@ def _p95_without_scraper(stats) -> float:
 @events.quitting.add_listener
 def _verdict(environment, **_kw):
     classes = {cls.__name__ for cls in (environment.user_classes or [])}
-    p95 = _p95_without_scraper(environment.stats)
-    failures = check_criteria(classes, p95, environment.stats.total.num_failures)
+    stats = environment.stats
+    p95 = _p95_without_scraper(stats)
+    runner = environment.runner
+    exceptions = len(getattr(runner, "exceptions", {}) or {})
+    failures = check_criteria(classes, p95_ms=p95, requests=stats.total.num_requests,
+                              failures=stats.total.num_failures, exceptions=exceptions)
     for line in failures:
         print(f"FAIL: {line}")
-    # These criteria replace Locust's default "exit 1 on any failure", which
-    # a scraper run would always trip (the other users' 429s are counted
-    # by the criteria instead).
+    # Set explicitly: Locust's default would fail a scraper run on its own
+    # 429s; the checks above already cover failures and exceptions.
     environment.process_exit_code = 1 if failures else 0
     if not failures:
-        print(f"PASS: {', '.join(sorted(classes))} (p95 without the scraper {p95:.0f} ms; "
+        print(f"PASS: {', '.join(sorted(classes))} (achieved {stats.total.total_rps:.1f} req/s; "
+              f"p95 without the scraper {p95:.0f} ms; "
               f"429s: scraper {_count_where('429', scraper=True)}, "
               f"others {_count_where('429', scraper=False)})")
 
@@ -156,8 +170,13 @@ class DKUser(HttpUser):
         if os.environ.get("DK_LT_SPOOF_IPS", "1") == "1":
             self.client.headers["CF-Connecting-IP"] = _next_ip()
         self.mcp_url = os.environ.get("DK_MCP_URL") or f"{self.host.rstrip('/')}/mcp"
-        self.mcp_session: str | None = None
+        self._reset_mcp()
         self.rpc_id = 0
+
+    def _reset_mcp(self) -> None:
+        self.mcp_session: str | None = None
+        self.mcp_protocol: str | None = None
+        self.mcp_ready = False  # initialized, with or without a session id
 
     # REST ------------------------------------------------------------------
 
@@ -172,7 +191,7 @@ class DKUser(HttpUser):
         # product or version this index doesn't hold).
         with self.client.get("/search", params=params, name=name,
                              catch_response=True) as r:
-            _label_429(r)
+            _label_429(r, name)
 
     def rest_document(self, url: str, name: str = "GET /document") -> None:
         with self.client.get("/document", params={"url": url}, name=name,
@@ -180,16 +199,19 @@ class DKUser(HttpUser):
             if r.status_code == 404:
                 r.success()  # page not in this index: fine for load purposes
             else:
-                _label_429(r)
+                _label_429(r, name)
 
     # MCP (streamable HTTP, JSON-RPC) ---------------------------------------
 
     def _rpc(self, method: str, params: dict | None, name: str,
              notify: bool = False) -> dict | None:
+        """One JSON-RPC call; marks the request failed and returns None on error."""
         headers = {"Accept": "application/json, text/event-stream",
                    "Content-Type": "application/json"}
         if self.mcp_session:
             headers["Mcp-Session-Id"] = self.mcp_session
+        if self.mcp_protocol:
+            headers["MCP-Protocol-Version"] = self.mcp_protocol
         body: dict = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             body["params"] = params
@@ -198,74 +220,93 @@ class DKUser(HttpUser):
             body["id"] = self.rpc_id
         with self.client.post(self.mcp_url, data=json.dumps(body), headers=headers,
                               name=name, catch_response=True) as r:
+            if r.status_code == 404 and self.mcp_session:
+                self._reset_mcp()  # session expired or server restarted
+                r.failure("HTTP 404: MCP session lost, re-initializing")
+                return None
             if r.status_code >= 400:
-                r.failure(f"HTTP {r.status_code}")
+                if r.status_code == 429:
+                    _label_429(r, name)
+                else:
+                    r.failure(f"HTTP {r.status_code}")
                 return None
             if "mcp-session-id" in r.headers:
                 self.mcp_session = r.headers["mcp-session-id"]
             if notify:
                 return None
-            msg = _parse_rpc(r)
-            if msg is None or "error" in msg:
+            msg = _parse_rpc(r, body["id"])
+            if msg is None or "error" in msg or not isinstance(msg.get("result"), dict):
                 r.failure(f"bad JSON-RPC reply: {str(msg)[:200]}")
                 return None
-            return msg.get("result")
+            result = msg["result"]
+            error = _tool_error(result) if method == "tools/call" else None
+            if error:
+                # Rate limits, busy and timeouts come back as a tool result
+                # whose text starts with "Error:", not as HTTP errors.
+                kind = _kind(error)
+                if kind:
+                    _status[(name, kind)] += 1
+                r.failure(f"tool error ({kind or 'other'}): {error[:120]}")
+                return None
+            return result
 
     def mcp_call(self, tool: str, arguments: dict) -> None:
-        if self.mcp_session is None:
+        if not self.mcp_ready:
             init = self._rpc("initialize", {
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "dk-loadtest", "version": "1"},
             }, name="MCP initialize")
             if init is None:
                 return
+            self.mcp_protocol = init.get("protocolVersion") or "2025-06-18"
             self._rpc("notifications/initialized", None, name="MCP initialized",
                       notify=True)
-        result = self._rpc("tools/call", {"name": tool, "arguments": arguments},
-                           name=f"MCP {tool}")
-        error = _tool_error(result)
-        if error:
-            # Rate limits, busy and timeouts come back as a tool result whose
-            # text starts with "Error:" (or with isError set), not as HTTP errors.
-            kind = "busy" if "busy" in error.lower() else "tool error"
-            events.request.fire(request_type="MCP", name=f"MCP {tool} {kind}",
-                                response_time=0, response_length=0,
-                                exception=Exception(error[:120]), context={})
+            self.mcp_ready = True
+        self._rpc("tools/call", {"name": tool, "arguments": arguments}, name=f"MCP {tool}")
 
 
-def _tool_error(result: dict | None) -> str | None:
+def _tool_error(result: dict) -> str | None:
     """The error text of a tools/call result, or None if it succeeded."""
-    if result is None:
-        return None
-    texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
+    texts = [c.get("text", "") for c in result.get("content", []) or []
+             if isinstance(c, dict) and c.get("type") == "text"]
     first = texts[0] if texts else ""
     if result.get("isError") or first.startswith("Error:"):
         return first or "tool returned isError"
-    if first.startswith(("Rate limit", "Too many")):
-        return first
     return None
 
 
-def _label_429(r) -> None:
-    """Say which 429 it is: the search pool was full, or a rate limit."""
+def _label_429(r, name: str) -> None:
+    """Fail a 429 and say which it is: the search pool was full, or a rate limit."""
     if r.status_code != 429:
         return
-    if "busy" in r.text.lower():
+    kind = _kind(r.text) or "429"
+    _status[(name, kind)] += 1
+    if kind == "busy":
         r.failure("429 server busy: search pool full (raise DK_MAX_CONCURRENT or add capacity)")
     else:
         r.failure("429 rate limited")
 
 
-def _parse_rpc(response) -> dict | None:
-    """The JSON-RPC message from a JSON or a text/event-stream reply."""
+def _parse_rpc(response, request_id: int) -> dict | None:
+    """The JSON-RPC reply to `request_id`, from a JSON or text/event-stream body.
+
+    An event stream may carry notifications or empty priming events before
+    the reply; data lines of one event are joined.
+    """
     ctype = response.headers.get("content-type", "")
     try:
-        if "text/event-stream" in ctype:
-            for line in response.text.splitlines():
-                if line.startswith("data:"):
-                    return json.loads(line[5:].strip())
-            return None
-        return response.json()
+        if "text/event-stream" not in ctype:
+            msg = response.json()
+            return msg if isinstance(msg, dict) else None
+        for event in response.text.replace("\r\n", "\n").split("\n\n"):
+            data = "\n".join(ln[5:].lstrip() for ln in event.split("\n")
+                             if ln.startswith("data:"))
+            if not data.strip():
+                continue
+            msg = json.loads(data)
+            if isinstance(msg, dict) and msg.get("id") == request_id:
+                return msg
+        return None
     except ValueError:
         return None
 
@@ -315,8 +356,11 @@ class ScraperUser(DKUser):
         with self.client.get("/document", params={"url": url},
                              name=f"{SCRAPER_PREFIX}GET /document",
                              catch_response=True) as r:
-            if r.status_code in (404, 429):
-                r.success()  # expected: unindexed page, or the limit doing its job
+            if r.status_code == 429:
+                _status[(f"{SCRAPER_PREFIX}GET /document", "429")] += 1
+                r.success()  # expected: the limit doing its job
+            elif r.status_code == 404:
+                r.success()  # page not in this index
 
 
 class HeavyUser(DKUser):

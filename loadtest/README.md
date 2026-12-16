@@ -20,6 +20,9 @@ Every user sends one request per second, so the user count is the request rate.
 - **Steady users mix their traffic:** 50% REST search, 30% MCP `search_percona_docs` and 20% document reads.
 - **Exit code:** at the end of a run the scenario's pass criteria are checked and printed as `PASS:` or `FAIL:` lines, and Locust exits with code 1 if any fails.
 - **Busy responses fail the run.** A 429 that says "busy" means the search pool was full (`DK_MAX_CONCURRENT`). It's reported separately from rate-limit 429s, as a capacity problem.
+- **Any failure fails the run:** for any user, including MCP tool results that start with `Error:`, lost MCP sessions, uncaught exceptions, and a run that made no requests. The scraper's own 404s and 429s are expected and don't count.
+- **Load model:** each user waits for its reply before the next request (a closed loop), so a slow server gets less than the target rate. The `PASS:` line prints the rate actually achieved: compare it with the user count. The first MCP call of each user also sends `initialize`.
+- **Single process only:** the 429, busy and 5xx counters live in the Locust process, so `--master`/`--worker` runs give empty checks.
 - **Spike settings:** `DK_LT_PEAK_USERS` and `DK_LT_HOLD_S` change the spike's peak and hold time, e.g. for a quick check.
 
 ## Settings
@@ -45,6 +48,8 @@ percona-dk-mcp --transport streamable-http --host 127.0.0.1 --port 8402 &
 DK_MCP_URL=http://127.0.0.1:8402/mcp \
   locust -f loadtest/locustfile.py --headless -u 5 -r 5 -t 30s --host http://127.0.0.1:8000 SteadyUser
 ```
+
+On a single laptop the scraper, Locust and both servers share the CPU, so scenario 3's latency check mostly measures the test machine. Use it locally to check the 429 behaviour, and take latency from runs on separate machines.
 
 Wait a minute between runs. The rate-limit window is 60 s, and every run reuses the same spoofed addresses.
 
