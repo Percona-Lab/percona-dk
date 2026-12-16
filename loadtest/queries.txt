@@ -1,0 +1,101 @@
+# query<TAB>version (optional). Generated from eval/golden.jsonl; no user queries.
+How do I switch Percona Server over to the thread pool connection handling?	8.4
+What does binlog_space_limit do and how do I set it?	8.4
+log_slow_rate_limit to sample slow queries	8.4
+utility_user_schema_access setting	8.4
+Which environment variables does the Percona Server docker image support?	8.4
+set up the keyring vault component for encryption at rest	8.4
+upgrade in place from MySQL 8.0 to Percona Server 8.4	8.4
+mask_inner function to hide part of a string	8.4
+ERROR 1146 (42S02): Table 'shop.orders' doesn't exist	8.4
+What was fixed in Percona Server 8.4.11-12?	8.4
+store embeddings in a VECTOR column and create a vector index in Percona Server	9.7
+what should I check before moving from 8.4 to 9.7?	9.7
+write a stored procedure in JavaScript with the js_lang component	9.7
+let users log in to MySQL with an OpenID Connect identity provider	9.7
+Percona Server 9.7.4-4 release notes	9.7
+thread_pool_size and thread_pool_max_threads defaults	8.0
+install the MyRocks storage engine on Percona Server 8.0	8.0
+enable the audit_log plugin and choose a log format	8.0
+bootstrap the first node of a new Percona XtraDB Cluster	8.4
+configure xtrabackup as the SST method for a joining node	8.4
+wsrep_applier_threads variable	8.4
+wsrep_local_state_comment values Donor/Desynced and Synced	8.4
+how big can gcache.size be, wsrep_provider_options	8.4
+pxc_strict_mode ENFORCING blocks which operations?	8.4
+every node in my PXC cluster went down, how do I bring it back?	8.4
+put ProxySQL in front of a Percona XtraDB Cluster for load balancing	8.4
+add a Galera arbitrator to a two node cluster	8.4
+joiner node keeps failing with WSREP: SST failed, node refuses to join	8.4
+how to bootstrap the first node in PXC 8.0	8.0
+Percona XtraDB Cluster 8.4.11-12 release notes	8.4
+How can I take an incremental backup of MySQL with xtrabackup?	8.4
+prepare a full backup before restoring it	8.4
+make a compressed backup and decompress it later	8.4
+xtrabackup --encrypt-key and --encrypt-threads	8.4
+upload a backup straight to Amazon S3	8.4
+xtrabackup exited with code 1, what does it mean?	8.4
+xtrabackup --parallel option	8.4
+faster incremental backups using page tracking	8.4
+back up only some tables with --tables-file	8.4
+build a new GTID based replica from a backup	8.4
+incremental backup with xtrabackup 8.0	8.0
+what's new in XtraBackup 8.4.0-8	8.4
+authenticate MongoDB users against LDAP without SASL	8.0
+encrypt data at rest using HashiCorp Vault for the master key	8.0
+take a hot backup of a running mongod	8.0
+auditLog.filter and auditLog.destination settings	8.0
+configure OIDC authentication with Okta	8.0
+upgrade a replica set from 7.0 to 8.0	8.0
+operationProfiling.rateLimit slow operations sampling	8.0
+run Percona Server for MongoDB in a Docker container	8.0
+use the Percona Memory Engine inMemory storage	7.0
+redactClientLogData to hide data in logs	7.0
+use a KMIP server to manage encryption keys	7.0
+is FIPS mode supported and how do I enable it?	7.0
+configure Patroni for a highly available PostgreSQL cluster	17
+set up an etcd cluster for Patroni	17
+configure pgBackRest with a Patroni cluster	17
+route clients to the Patroni leader with HAProxy	17
+install Percona Distribution for PostgreSQL on Ubuntu	17
+major version upgrade with pg_upgrade	17
+authenticate PostgreSQL users through LDAP	17
+apt update fails with 404 Not Found for a Percona repository	17
+which extensions are included in the distribution?	17
+deploy PostGIS for spatial data	17
+configure Patroni on PostgreSQL 16	16
+apply a minor update to PostgreSQL 16 packages	16
+add a MySQL instance to PMM monitoring	
+monitor a MongoDB replica set with PMM	
+how do I connect PostgreSQL to PMM, pg_stat_monitor or pg_stat_statements?	
+run my own SQL queries as custom metrics in PMM	
+which MySQL metrics does Query Analytics show	
+mute an alert for a maintenance window	
+upgrade PMM Server running in Docker	
+PMM server docker environment variables list	
+enable SSL/TLS for PMM Server with my own certificates	
+avoid putting PMM server password on the command line	
+schedule regular backups of a MySQL cluster managed by the operator	
+expose the MySQL cluster outside Kubernetes	
+which Custom Resource option controls the number of HAProxy or router pods?	
+take an on-demand backup of Percona XtraDB Cluster on Kubernetes	
+restore a PXC cluster to a specific point in time on Kubernetes	
+use cert-manager for the TLS certificates of a Percona XtraDB Cluster managed by the Percona Operator for MySQL	
+enable sharding in a MongoDB cluster on Kubernetes	
+configure backups for MongoDB on Kubernetes with PBM	
+which Custom Resource option sets the replica set size?	
+run a one-off backup of a PostgreSQL cluster managed by the operator	
+upgrade PostgreSQL to the next major version using the operator	
+deploy a standby cluster for disaster recovery	
+pt-online-schema-change --max-lag replication delay	
+pt-online-schema-change foreign keys: what does --alter-foreign-keys-method do?	
+analyze the slow query log and find the worst queries	
+pt-table-checksum --chunk-size and --chunk-time tuning	
+automatically kill queries running longer than a limit	
+collect diagnostics when a MySQL stall happens	
+make a logical backup of a MongoDB cluster with pbm	
+restore MongoDB to a point in time using oplog slices	
+storage.s3.endpointUrl and credentials for S3 compatible storage	
+list of pbm CLI commands and flags	
+pbm status shows an agent as not running or a backup stuck, how do I diagnose it?	
+restore from a physical backup	

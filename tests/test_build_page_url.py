@@ -36,6 +36,8 @@ from percona_dk.ingest import _build_page_url
         # PMM: fixed /3/ version segment.
         ("percona/pmm-doc", "docs/setting-up/client/mongodb.md", None,
          "https://docs.percona.com/percona-monitoring-and-management/3/setting-up/client/mongodb.html"),
+        ("percona/pmm", "documentation/docs/install-pmm/index.md", None,
+         "https://docs.percona.com/percona-monitoring-and-management/3/install-pmm.html"),
         # Operators: Mongo / PS / PXC are unversioned...
         ("percona/k8spsmdb-docs", "docs/backups.md", None,
          "https://docs.percona.com/percona-operator-for-mongodb/backups.html"),
