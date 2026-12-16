@@ -8,6 +8,7 @@ over the ingested Percona documentation corpus.
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,8 +20,8 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk import lifecycle, limits, models, ratelimit
-from percona_dk.privacy import client_keys
+from percona_dk import lifecycle, limits, metrics, models, ratelimit
+from percona_dk.privacy import client_keys, metrics_client
 from percona_dk.retrieval import (
     Source,
     no_docs_note,
@@ -173,6 +174,7 @@ def _get_repo_versions() -> dict[str, list[str]]:
 @app.on_event("startup")
 def _on_startup() -> None:
     _warmup()
+    metrics.start_purge_thread()
 
 
 # ---------------------------------------------------------------------------
@@ -245,10 +247,13 @@ def _known_versions() -> set[str]:
     return {v for vs in _get_repo_versions().values() for v in vs}
 
 
-def _pooled_search(*args, **kwargs):
-    """run_search on the bounded pool; busy -> 429, timeout -> 504."""
+def _pooled_search(*args, **kwargs) -> tuple[list, int]:
+    """run_search on the bounded pool, as (candidates, CPU ms).
+
+    Busy -> 429, timeout -> 504.
+    """
     try:
-        return limits.pool().run(run_search, *args, **kwargs)
+        return limits.pool().run(metrics.cpu_timed, run_search, *args, **kwargs)
     except limits.Busy:
         raise HTTPException(
             status_code=429, detail="Server busy, retry shortly.",
@@ -274,13 +279,37 @@ def _limit_search(request: Request) -> None:
     _enforce_rate_limit(request, ratelimit.search_limiter())
 
 
+def _record(request: Request, tool: str, started: float, *, results: int,
+            top_score: float | None = None, cpu_ms: int = 0,
+            query: str | None = None, top_repo: str | None = None) -> None:
+    """One metrics event for a request that passed the rate limit."""
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    peer = request.client.host if request.client else None
+    metrics.record(
+        tool, client=metrics_client(headers, peer), client_name="rest",
+        results=results, top_score=top_score,
+        latency_ms=int((time.monotonic() - started) * 1000), cpu_ms=cpu_ms,
+        query=query, top_repo=top_repo,
+    )
+
+
+def _record_search(request: Request, started: float, query: str,
+                   cands: list, cpu_ms: int) -> None:
+    top = cands[0] if cands else None
+    _record(request, "search_percona_docs", started, results=len(cands),
+            top_score=round(1.0 - top.distance / 2.0, 4) if top else None,
+            cpu_ms=cpu_ms, query=query,
+            top_repo=top.meta.get("source_repo") if top else None)
+
+
 @app.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest, request: Request):
     """Semantic search over Percona documentation. Returns top-k ranked chunks."""
     _limit_search(request)
+    started = time.monotonic()
     collection = _get_collection()
 
-    cands = _pooled_search(
+    cands, cpu_ms = _pooled_search(
         collection, req.query, req.top_k, req.version, req.source,
         _known_versions(), lexical=_get_lexical(),
     )
@@ -309,6 +338,7 @@ def search(req: SearchRequest, request: Request):
             )
 
     log.info("search len=%d results=%d", len(req.query), len(items))
+    _record_search(request, started, req.query, cands, cpu_ms)
 
     # If results span multiple versions of any repo and the caller didn't
     # already pass `version`, attach a hint listing the indexed versions
@@ -370,11 +400,13 @@ def search_get(
         GET /search?q=pxc+bootstrap+first+node&version=8.4&top_k=5
     """
     _limit_search(request)
+    started = time.monotonic()
     top_k = max(1, min(top_k, limits.MAX_TOP_K))
     known = _known_versions()
-    cands = _pooled_search(_get_collection(), q, top_k, version, source, known,
-                           lexical=_get_lexical())
+    cands, cpu_ms = _pooled_search(_get_collection(), q, top_k, version, source,
+                                   known, lexical=_get_lexical())
     log.info("search len=%d results=%d", len(q), len(cands))
+    _record_search(request, started, q, cands, cpu_ms)
     body = format_search_markdown(
         q, to_chroma_shape(cands), version, _get_repo_versions,
         note=no_docs_note(version, source, known, [c.meta for c in cands]),
@@ -430,6 +462,10 @@ def get_document_by_url(
     returns the 8.4 file. Same response shape as the path form.
     """
     _limit_search(request)
+    return _tracked_document(request, _document_by_url, url, max_chars, offset)
+
+
+def _document_by_url(url: str, max_chars: int, offset: int) -> dict:
     try:
         resolved = resolve_page_url(_get_collection(), url)
     except Exception as exc:
@@ -470,7 +506,20 @@ def get_document(
     break and ends with a line giving the `offset` of the next page.
     """
     _limit_search(request)
-    return _document_page(repo, path, version, max_chars, offset)
+    return _tracked_document(request, _document_page, repo, path, version,
+                             max_chars, offset)
+
+
+def _tracked_document(request: Request, fn, *args) -> dict:
+    """Call a /document handler body and record one get_percona_doc event."""
+    started = time.monotonic()
+    try:
+        page = fn(*args)
+    except HTTPException:
+        _record(request, "get_percona_doc", started, results=0)
+        raise
+    _record(request, "get_percona_doc", started, results=1)
+    return page
 
 
 def _document_page(repo: str, path: str, version: str | None, max_chars: int, offset: int) -> dict:
@@ -536,6 +585,7 @@ def feedback(req: FeedbackRequest, request: Request):
     give_feedback.
     """
     _enforce_rate_limit(request, ratelimit.feedback_limiter())
+    started = time.monotonic()
     try:
         entry = append_feedback(
             FEEDBACK_FILE, req.message, req.category,
@@ -543,9 +593,11 @@ def feedback(req: FeedbackRequest, request: Request):
         )
     except OSError:
         log.exception("Failed to write feedback to %s", FEEDBACK_FILE)
+        _record(request, "give_feedback", started, results=0)
         raise HTTPException(status_code=500, detail="Feedback could not be saved on the server.")
 
     log.info("Feedback %s recorded (%s/%s)", entry["id"], req.category, req.severity or "-")
+    _record(request, "give_feedback", started, results=1)
     return FeedbackResponse(id=entry["id"], category=req.category)
 
 

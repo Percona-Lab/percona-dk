@@ -19,11 +19,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from percona_dk.privacy import (
-    client_ip, client_keys, install_tool_arg_redaction, redacted_headers,
-    request_context, truncate_ip,
+    client_ip, client_keys, install_tool_arg_redaction, metrics_client,
+    redacted_headers, request_context, truncate_ip,
 )
 from percona_dk.lexical import LexicalIndex, lexical_path
-from percona_dk import lifecycle, limits, models, ratelimit
+from percona_dk import lifecycle, limits, metrics, models, ratelimit
 from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
@@ -360,6 +360,28 @@ def _client_keys(ctx: Context) -> list[str]:
     return client_keys(headers, peer, session_id)
 
 
+def _client_name(ctx: Context | None) -> str | None:
+    """The MCP client's self-reported name (clientInfo.name), if any."""
+    try:
+        name = ctx.session.client_params.clientInfo.name
+    except Exception:  # no ctx, no session, or no clientInfo
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+def _record(ctx: Context | None, tool: str, started: float, *, results: int,
+            top_score: float | None = None, cpu_ms: int = 0,
+            query: str | None = None, top_repo: str | None = None) -> None:
+    """One metrics event for a tool call that passed the rate limit."""
+    headers, peer = request_context()
+    metrics.record(
+        tool, client=metrics_client(headers, peer), client_name=_client_name(ctx),
+        results=results, top_score=top_score,
+        latency_ms=int((time.monotonic() - started) * 1000), cpu_ms=cpu_ms,
+        query=query, top_repo=top_repo,
+    )
+
+
 @mcp.tool()
 def search_percona_docs(
     query: str,
@@ -464,19 +486,26 @@ def search_percona_docs(
     """
     if not ratelimit.search_limiter().allow_all(_client_keys(ctx)):
         return ratelimit.RATE_LIMIT_MESSAGE
+    started = time.monotonic()
     if len(query) > limits.MAX_QUERY_CHARS:
         return f"Error: query is longer than {limits.MAX_QUERY_CHARS} characters."
     top_k = max(1, min(top_k, limits.MAX_TOP_K))
     collection = _get_collection()
     known = {v for vs in _get_repo_versions().values() for v in vs}
     try:
-        cands = limits.pool().run(search, collection, query, top_k, version,
-                                  source, known, lexical=_get_lexical())
+        cands, cpu_ms = limits.pool().run(
+            metrics.cpu_timed, search, collection, query, top_k, version,
+            source, known, lexical=_get_lexical())
     except limits.Busy:
         return "Error: server busy, retry in a few seconds."
     except limits.SearchTimeout:
         return "Error: search timed out."
     log.info("search len=%d results=%d", len(query), len(cands))
+    top = cands[0] if cands else None
+    _record(ctx, "search_percona_docs", started, results=len(cands),
+            top_score=round(1.0 - top.distance / 2.0, 4) if top else None,
+            cpu_ms=cpu_ms, query=query,
+            top_repo=top.meta.get("source_repo") if top else None)
     return format_search_markdown(
         query, to_chroma_shape(cands), version, _get_repo_versions,
         note=no_docs_note(version, source, known, [c.meta for c in cands]),
@@ -542,6 +571,16 @@ def get_percona_doc(
     """
     if not ratelimit.search_limiter().allow_all(_client_keys(ctx)):
         return ratelimit.RATE_LIMIT_MESSAGE
+    started = time.monotonic()
+    out = _get_doc(repo, path, version, url, max_chars, offset)
+    _record(ctx, "get_percona_doc", started,
+            results=0 if out.startswith("Error:") else 1)
+    return out
+
+
+def _get_doc(repo: str | None, path: str | None, version: str | None,
+             url: str | None, max_chars: int, offset: int) -> str:
+    """get_percona_doc's body: page text, or a message starting "Error:"."""
     if url:
         try:
             resolved = resolve_page_url(_get_collection(), url)
@@ -606,7 +645,7 @@ def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, st
 
 
 @mcp.tool()
-def list_versions(product: str) -> str:
+def list_versions(product: str, ctx: Context = None) -> str:
     """List a Percona product's versions (latest, supported or EOL, from
     docs.percona.com) and whether this server has each one indexed.
 
@@ -622,9 +661,11 @@ def list_versions(product: str) -> str:
         A Markdown table: Version | Status | Indexed in DK.
     """
     from percona_dk.ingest import _REPO_URL_MAP
+    started = time.monotonic()
     result = lifecycle.lookup(
         product, lifecycle.lifecycle_path(CHROMA_DIR), _get_repo_versions(), _REPO_URL_MAP,
         _get_indexed_repos())
+    _record(ctx, "list_versions", started, results=0 if result.get("error") else 1)
     return lifecycle.render_markdown(result)
 
 
@@ -672,6 +713,7 @@ def give_feedback(
     """
     if not ratelimit.feedback_limiter().allow_all(_client_keys(ctx)):
         return ratelimit.RATE_LIMIT_MESSAGE
+    started = time.monotonic()
     try:
         entry = append_feedback(
             FEEDBACK_FILE, message, category,
@@ -679,9 +721,11 @@ def give_feedback(
         )
     except OSError:
         log.exception("Failed to write feedback to %s", FEEDBACK_FILE)
+        _record(ctx, "give_feedback", started, results=0)
         return "Error: Feedback could not be saved on the server."
 
     log.info("Feedback %s recorded (%s/%s)", entry["id"], category, severity or "-")
+    _record(ctx, "give_feedback", started, results=1)
     return f"Thanks - feedback recorded (id {entry['id']}, category {category})."
 
 
@@ -706,7 +750,10 @@ def main():
 
     if args.transport == "stdio":
         mcp.run()
-    elif args.transport == "sse":
+        return
+    # A long-running HTTP server: expire old metrics and feedback daily.
+    metrics.start_purge_thread()
+    if args.transport == "sse":
         import uvicorn
         from starlette.middleware import Middleware
 

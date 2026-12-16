@@ -6,6 +6,11 @@ its IP. The hash is pseudonymous, not anonymous: anyone holding
 DK_HASH_SECRET can recompute it for a known IP. Without the secret it cannot
 be reversed or linked across days, because the day is part of the input.
 
+Usage metrics use a different id (metrics_client): a keyed hash of the ISO
+week and the truncated IP (/24 IPv4, /48 IPv6). A daily hash could not show
+repeat use on 2+ days within a week; a weekly hash of a truncated address
+can, and still never stores a full IP or links clients across weeks.
+
 Forwarded client-IP headers (CF-Connecting-IP, X-Forwarded-For) are only
 trusted when DK_TRUST_PROXY_HEADERS is set; otherwise anyone could spoof
 them and pick their own rate-limit key.
@@ -119,6 +124,25 @@ def client_key(
         today = datetime.now(timezone.utc).date()
         return f"ip:{daily_hash(ip, today, secret())}"
     return ANON_KEY
+
+
+def metrics_client(
+    headers: Mapping[str, str] | None, peer: str | None, *, today: date | None = None
+) -> str:
+    """Client id for usage metrics: stable within one ISO week (UTC).
+
+    "local" when there is no HTTP request, "anon" when there is no IP, else
+    "w:" + HMAC(secret, "<iso year>-W<iso week>|<truncated IP>")[:16].
+    """
+    if headers is None:
+        return LOCAL_KEY
+    ip = client_ip(headers, peer)
+    if not ip:
+        return ANON_KEY
+    day = today or datetime.now(timezone.utc).date()
+    year, week, _ = day.isocalendar()
+    msg = f"{year}-W{week:02d}|{truncate_ip(ip)}".encode()
+    return "w:" + hmac.new(secret(), msg, hashlib.sha256).hexdigest()[:16]
 
 
 def client_keys(

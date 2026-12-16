@@ -4,7 +4,9 @@
   MCP server and the REST server point at a per-test tmp dir, so no test
   writes a keyword index, marker or feedback file into the real data dir.
   test_api.py and test_verify_ingestion.py are exempt: they are opt-in
-  smoke tests against a real ingested index.
+  smoke tests against a real ingested index. metrics.db is the exception
+  to the exemption: every test, those two included, writes it to tmp.
+- The daily purge thread never starts (a sentinel marks it as running).
 - Search tuning env vars (a developer `.env` is loaded at import) are
   cleared, so tests see the defaults.
 - Module-level caches and once-only warning flags are reset.
@@ -12,8 +14,8 @@
 
 import pytest
 
-from percona_dk import (community, ingest, limits, mcp_server, models, privacy,
-                        ratelimit, retrieval, server)
+from percona_dk import (community, ingest, limits, mcp_server, metrics, models,
+                        privacy, ratelimit, retrieval, server)
 
 REAL_INDEX_TESTS = {"test_api.py", "test_verify_ingestion.py"}
 
@@ -32,6 +34,7 @@ _DATA_PATHS = {
     "LAST_INGEST_FILE": ".last_ingest",
     "FEEDBACK_FILE": "feedback.jsonl",
     "STATE_FILE": ".last_ingest_community.json",
+    "METRICS_DB": "metrics.db",
 }
 
 
@@ -55,10 +58,14 @@ def _isolate(request, tmp_path_factory, monkeypatch):
         monkeypatch.setattr(mod, "_repo_versions_cache", None)
         monkeypatch.setattr(mod, "_indexed_repos_cache", None)
 
+    monkeypatch.setattr(metrics, "_purge_thread", object())
+    metrics_dir = tmp_path_factory.mktemp("metrics")
+    monkeypatch.setattr(metrics, "METRICS_DB", metrics_dir / "metrics.db")
+
     if request.node.path.name in REAL_INDEX_TESTS:
         return
     data = tmp_path_factory.mktemp("data")
-    for mod in (ingest, community, mcp_server, server):
+    for mod in (ingest, community, mcp_server, server, metrics):
         monkeypatch.setattr(mod, "_collection", None, raising=False)
         for attr, rel in _DATA_PATHS.items():
             if hasattr(mod, attr):
