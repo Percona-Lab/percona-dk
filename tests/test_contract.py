@@ -87,12 +87,17 @@ def _compatible(old, new) -> bool:
     """True if every value `old` accepts, `new` accepts too.
 
     Conservative: the shape must stay the same, except that defaults may
-    change, enums may gain values, and anyOf/oneOf branches may be
-    reordered or added. Any other added or changed keyword counts as a
-    change, even one that only loosens.
+    change, enums may gain values, anyOf/oneOf branches may be reordered or
+    added (a plain schema may become a union that includes it), and maps of
+    names (properties, $defs) may gain entries. Any other added or changed
+    keyword counts as a change, even one that only loosens.
     """
     if isinstance(old, dict) and isinstance(new, dict):
-        if old.keys() - {"default"} != new.keys() - {"default"}:
+        new_keys = new.keys() - {"default"}
+        union = next(iter(new_keys & _UNIONS), None)
+        if union and new_keys == {union} and not old.keys() & _UNIONS:
+            return any(_compatible(old, branch) for branch in new[union])
+        if old.keys() - {"default"} != new_keys:
             return False
         for key, value in old.items():
             if key == "default":
@@ -103,12 +108,21 @@ def _compatible(old, new) -> bool:
             elif key in _UNIONS:
                 if not all(any(_compatible(o, n) for n in new[key]) for o in value):
                     return False
+            elif key in _NAME_MAPS and isinstance(value, dict):
+                if not _compatible_names(value, new[key]):
+                    return False
             elif not _compatible(value, new[key]):
                 return False
         return True
     if isinstance(old, list) and isinstance(new, list):
         return len(old) == len(new) and all(map(_compatible, old, new))
     return old == new
+
+
+def _compatible_names(old: dict, new) -> bool:
+    """A map of names keeps every old entry, compatibly; new names are fine."""
+    return isinstance(new, dict) and all(
+        name in new and _compatible(schema, new[name]) for name, schema in old.items())
 
 
 def _by_name(tools: list[dict]) -> dict[str, dict]:
@@ -141,8 +155,12 @@ def additive_violations(old: list[dict], new: list[dict]) -> list[str]:
             problems.append(f"{name}: parameter {param!r} is now required")
         # Everything else: $defs (which $ref'd parameters point at), the
         # top-level type and any other top-level keyword.
-        if not _compatible(_without(old_schema, "properties", "required"),
-                           _without(new_schema, "properties", "required")):
+        old_rest = _without(old_schema, "properties", "required")
+        new_rest = _without(new_schema, "properties", "required")
+        for defs in ("$defs", "definitions"):  # a new parameter may add the first defs
+            if defs in new_rest and defs not in old_rest:
+                old_rest[defs] = {}
+        if not _compatible(old_rest, new_rest):
             problems.append(f"{name}: schema changed outside its parameters")
     return problems
 
@@ -287,3 +305,34 @@ def test_checker_allows_reordered_and_added_union_branches():
     assert additive_violations(old, reordered) == []
     assert additive_violations(old, widened) == []
     assert additive_violations(widened, old) != []
+
+
+def test_checker_allows_new_parameter_with_defs():
+    old = [{"name": "t", "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}}]
+    new = [{"name": "t", "inputSchema": {
+        "type": "object",
+        "properties": {"q": {"type": "string"}, "m": {"$ref": "#/$defs/M", "default": "a"}},
+        "$defs": {"M": {"enum": ["a"], "type": "string"}}}}]
+    assert additive_violations(old, new) == []
+    newer = copy.deepcopy(new)
+    newer[0]["inputSchema"]["$defs"]["N"] = {"type": "integer"}
+    assert additive_violations(new, newer) == []
+    del newer[0]["inputSchema"]["$defs"]["M"]
+    assert additive_violations(new, newer) != []
+
+
+def test_checker_allows_widening_a_scalar_to_a_union():
+    old = _tool({"s": {"type": "string"}})
+    assert additive_violations(old, _tool({"s": {"anyOf": [{"type": "string"},
+                                                           {"type": "null"}],
+                                                 "default": None}})) == []
+    assert additive_violations(old, _tool({"s": {"anyOf": [{"type": "integer"},
+                                                           {"type": "null"}]}})) != []
+
+
+def test_checker_nested_object_fields():
+    def obj(props):
+        return _tool({"o": {"type": "object", "properties": props}})
+    a = {"type": "string"}
+    assert additive_violations(obj({"a": a}), obj({"a": a, "b": a})) == []
+    assert additive_violations(obj({"a": a, "default": a}), obj({"a": a})) != []
