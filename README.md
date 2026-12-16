@@ -154,7 +154,7 @@ Percona doc repos (GitHub)
 
 Call again with that `offset` for the next page. Pass a larger `max_chars` to get more in one call.
 
-**Agent feedback.** `give_feedback` tells agents to report, without asking the user first, when a doc is wrong, missing, contradictory or outdated, when a product behaves differently from its docs, or when a percona-dk tool misbehaves. `category` is one of `documentation`, `product`, `mcp_server` or `other`; `severity` is optional (`high`, `medium`, `low`). The description also tells agents never to include secrets or private data (passwords, keys, tokens, hostnames, customer names, the user's own config). Each submission is appended as one JSON line, with a UTC timestamp and a short id, to `$DATA_DIR/feedback.jsonl` on the machine running the MCP server (for the remote shim, that is the shared instance). Nothing is sent anywhere else. Review it with:
+**Agent feedback.** `give_feedback` tells agents to report, without asking the user first, when a doc is wrong, missing, contradictory or outdated, when a product behaves differently from its docs, or when a percona-dk tool misbehaves. `category` is one of `documentation`, `product`, `mcp_server` or `other`; `severity` is optional (`high`, `medium`, `low`). The description also tells agents never to include secrets or private data (passwords, keys, tokens, hostnames, customer names, the user's own config). Secrets that slip through are scrubbed (see [Usage metrics and retention](#usage-metrics-and-retention)) and entries expire after 90 days. Each submission is appended as one JSON line, with a UTC timestamp and a short id, to `$DATA_DIR/feedback.jsonl` on the machine running the MCP server (for the remote shim, that is the shared instance). Nothing is sent anywhere else. Review it with:
 
 ```bash
 tail -n 20 ~/percona-dk/data/feedback.jsonl | jq .
@@ -197,7 +197,7 @@ The installer lets you choose which stacks to index. All repos are public Percon
 | **Kubernetes Operators** | `percona/k8spsmdb-docs` | Operator for MongoDB |
 | **Kubernetes Operators** | `percona/k8spg-docs` | Operator for PostgreSQL |
 | **OpenEverest** | `openeverest/everest-doc` | OpenEverest DBaaS Platform |
-| **Tools and PMM** | `percona/pmm-doc` | Percona Monitoring and Management |
+| **Tools and PMM** | `percona/pmm` | Percona Monitoring and Management (PMM 3) |
 | **Tools and PMM** | `percona/pmm_dump_docs` | PMM Dump |
 | **Tools and PMM** | `percona/proxysql-admin-tool-doc` | ProxySQL Admin Tool |
 | **Tools and PMM** | `percona/percona-toolkit` | Percona Toolkit (RST docs) |
@@ -319,6 +319,73 @@ Use cases this unlocks:
 - **Custom connectors** -- any client that adds an MCP server by URL can connect, subject to the reachability rules above (direct-connect clients work on any address they can reach; native Claude connectors need a public URL).
 
 If you just want the default single-user experience, stick with the stdio install from the Quick Start -- no flags needed.
+
+## Running as a public endpoint
+
+These settings matter when the HTTP MCP server or the REST API is reachable by anyone. Local stdio use is unaffected: calls with no HTTP request are never rate-limited.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DK_HASH_SECRET` | random per process | HMAC secret for the per-day client-IP hash used as a rate-limit key. The hash is pseudonymous: anyone with the secret can recompute it for a known IP. |
+| `DK_MAX_CONCURRENT` | `4` | Searches that may run at once. A search that finds no free slot gets "busy" (REST: 429 with `Retry-After`). |
+| `DK_SEARCH_TIMEOUT_S` | `10` | Seconds a caller waits for a search (REST: 504 after that). |
+| `DK_CLIENT_RATE_PER_MIN` | `120` | Search and document calls per client per minute (REST: 429 with `Retry-After`). Feedback is fixed at 5 per client per hour. |
+| `DK_TRUST_PROXY_HEADERS` | off | `1`/`true`/`yes`/`on`: take the client IP from `CF-Connecting-IP`, else the right-most `X-Forwarded-For` entry. Off: use the socket peer address only. |
+
+- **Limits and the search pool are per process.** Run one worker; N workers means N times every limit.
+- **Set `DK_HASH_SECRET`.** Without it the hashes change on every restart and differ between processes.
+- **Set `DK_TRUST_PROXY_HEADERS=1` only when the origin is reachable solely through your proxy** (for example Cloudflare, then nginx). Otherwise any client can send a forged header and pick its own rate-limit key. nginx must set the headers itself from the verified address, not pass the client's on:
+
+  ```nginx
+  set_real_ip_from <each Cloudflare IP range>;
+  real_ip_header CF-Connecting-IP;
+
+  location /mcp {
+      proxy_set_header CF-Connecting-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $remote_addr;
+      # Streamable HTTP keeps long-lived streamed responses open:
+      # no buffering, HTTP/1.1 to the upstream, and a long read timeout.
+      proxy_http_version 1.1;
+      proxy_buffering off;
+      proxy_read_timeout 3600s;
+      proxy_pass http://127.0.0.1:8402;
+  }
+  ```
+
+- **Bind to loopback behind the proxy:** `percona-dk-mcp --transport streamable-http --host 127.0.0.1 --port 8402`, `percona-dk-server --host 127.0.0.1 --port 8000`.
+- **Logs.** percona-dk turns off uvicorn access logs and logs only query lengths and truncated IPs. nginx's default `access_log` still records `GET /search?q=...` and full client IPs: use a `log_format` without `$args`, `$request_uri` or `$request` (use `$uri`) and without full `$remote_addr`, or turn the access log off. If you start the apps with the `uvicorn` CLI instead of the entry points, pass `--no-access-log`.
+
+### Usage metrics and retention
+
+Each call that passes the rate limit adds one row to `$DATA_DIR/metrics.db` (SQLite): the tool, the client's self-reported name (MCP `clientInfo`, or `rest`), result count, top score, latency, CPU time, query length, top repo, and a client id. The client id is a keyed hash (`DK_HASH_SECRET`) of the ISO week and the truncated IP (/24 IPv4, /48 IPv6), so repeat use within a week can be counted while no full IP is stored and clients can't be linked across weeks. Raw query text goes only to a separate `queries` table. `metrics.db` is created with mode 0600. Client names that aren't short plain text are stored as `other`.
+
+| Data | Kept |
+|---|---|
+| Query text (`metrics.db`, `queries`) | 30 days |
+| Usage events (`metrics.db`, `events`) | 400 days |
+| Feedback (`feedback.jsonl`) | 90 days |
+
+The HTTP servers purge expired rows once a day; `percona-dk-report` also purges after printing. Feedback `message`, `context` and `tool_name` are scrubbed of secret assignments (names ending in password, passwd, pwd, secret, token, api key or access key, optionally followed by `_key`, `_id`, `_hash` or `_value`, as `NAME=value`, `NAME: value` or JSON), Bearer and Basic credentials, AWS key ids, URI credentials, PEM blocks and IPv4 addresses, then clipped to 2,000 characters (100 for `tool_name`). Appends and purges of `feedback.jsonl` take a file lock, so the MCP and REST servers can share one `DATA_DIR`.
+
+Weekly report (Markdown, or `--json`). Calls with no client id (stdio, or no IP) are counted separately and left out of unique clients and repeat rate. Client ids rotate each ISO week, so over more than 7 days a client counts once per week seen. Behind a proxy, set `DK_TRUST_PROXY_HEADERS=1`, or every user shares the proxy's id. The report shows unique clients, repeat rate, client mix, calls per tool, zero-result and low-score (top score < 0.35) search rates, top repos and CPU seconds.
+
+```bash
+percona-dk-report --days 7
+percona-dk-report --days 30 --json
+```
+
+## Search tuning
+
+Search defaults can be overridden in `.env`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HYBRID` | on | Dense vectors plus FTS5 keyword search, fused with RRF. `0`/`false`/`no`/`off` turns it off; `1`/`true`/`yes`/`on` keeps it on; any other value keeps it on and logs a warning. Only runs when the keyword index exists, otherwise search is dense-only. |
+| `COMMUNITY_PENALTY` | `0.08` | Rank penalty applied to forum and blog hits against docs when searching all sources. |
+| `COMMUNITY_RRF_WEIGHT` | `0.7` | Factor on community lists in the hybrid fusion. |
+| `RERANKER` | `none` | Optional fastembed cross-encoder (needs the `quality` extra). |
+
+On the 100-question golden set over the full 82k-chunk index, recall@3 went from 0.49 (dense only, penalty 0.05) to 0.62 (hybrid, penalty 0.08) at p95 ~1.6 s. The reranker stays off by default: p95 reached 5.3 s and it lowered recall on top of hybrid. Trade-off: the golden set scores docs pages only, so forum and blog hits are under-valued; community still appears in the top 10 for 75 of 100 questions.
 
 ## Keeping docs up to date
 

@@ -71,7 +71,8 @@ def test_shim_tools_match_mcp_server():
     """Same tool names and input schemas; get_percona_doc and give_feedback
     also share their descriptions."""
     local, shim = list_tools(mcp_server.mcp), list_tools(mcp_remote_shim.mcp)
-    assert set(shim) == set(local) == {"search_percona_docs", "get_percona_doc", "give_feedback"}
+    assert set(shim) == set(local) == {
+        "search_percona_docs", "get_percona_doc", "give_feedback", "list_versions"}
     for name in local:
         assert shim[name].inputSchema == local[name].inputSchema, name
     for name in ("get_percona_doc", "give_feedback"):
@@ -143,6 +144,14 @@ def test_search_version_scoping(backend):
     out = call(mcp_remote_shim.mcp, "search_percona_docs", query="xtrabackup backup", version="8.0", top_k=10)
     assert "**Version:** 8.0" in out
     assert "**Version:** 8.4" not in out
+
+
+def test_search_forwards_source(backend):
+    call(mcp_remote_shim.mcp, "search_percona_docs", query="pxc", source="docs")
+    call(mcp_remote_shim.mcp, "search_percona_docs", query="pxc")
+    bodies = [kw["json"] for m, ep, kw in backend if ep == "/search"]
+    assert bodies[0]["source"] == "docs"
+    assert bodies[1]["source"] == "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +247,8 @@ def test_rest_document_paging(corpus):  # noqa: F811
     assert second["offset"] == int(m.group(1))
     assert second["content"].startswith(f"[Continued from character {m.group(1)} ")
 
-    assert client.get(path, params={"max_chars": 1_000_000}).json()["content"] == BIG_PAGE
+    big = client.get(path, params={"max_chars": 1_000_000}).json()["content"]
+    assert big.startswith(BIG_PAGE[:40000 - 100]) and "[Truncated:" in big  # capped
     past = client.get(path, params={"offset": len(BIG_PAGE)})
     assert past.status_code == 400
     assert past.json()["detail"].startswith(f"offset {len(BIG_PAGE)} is past the end")
@@ -263,3 +273,14 @@ def test_rest_feedback(corpus):  # noqa: F811
 
     assert client.post("/feedback", json={"message": "x", "category": "bogus"}).status_code == 422
     assert client.post("/feedback", json={"category": "other"}).status_code == 422
+
+
+def test_post_search_unindexed_version_note_in_suggestion(corpus):  # noqa: F811
+    client = TestClient(server.app)
+    note = ("No docs are indexed for version 9.9; showing unversioned docs "
+            "and community results.")
+    r = client.post("/search", json={"query": "pxc bootstrap", "version": "9.9"})
+    assert r.status_code == 200
+    assert (r.json()["suggestion"] or "").startswith(note)
+    r = client.post("/search", json={"query": "xtrabackup", "version": "8.0"})
+    assert note not in (r.json()["suggestion"] or "")

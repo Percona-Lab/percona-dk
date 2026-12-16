@@ -10,12 +10,20 @@ hints only, so the shim can use this module without loading it.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import threading
 import uuid
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Callable, Iterator, Literal
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 if TYPE_CHECKING:
     import chromadb
@@ -46,16 +54,20 @@ def format_search_markdown(
     results: dict,
     version: str | None,
     get_repo_versions: Callable[[], dict[str, list[str]]],
+    *,
+    note: str | None = None,
 ) -> str:
     """Render a chroma query result as the Markdown layout agents see.
 
     Used by the `search_percona_docs` MCP tool and by `GET /search`, so
-    both surfaces return identical text.
+    both surfaces return identical text. `note` (e.g. retrieval.no_docs_note)
+    is put first, also when there are no results.
     """
     from percona_dk.repo_registry import suggest_repos
 
+    prefix = f"{note}\n\n" if note else ""
     if not results["documents"] or not results["documents"][0]:
-        msg = "No results found for your query."
+        msg = prefix + "No results found for your query."
         suggestion = suggest_repos(query, 0.0)
         if suggestion:
             msg += suggestion
@@ -77,6 +89,8 @@ def format_search_markdown(
         )
 
     output = "\n---\n".join(output_parts)
+
+    output = prefix + output
 
     # If any returned chunk is from a multi-version repo, hint that the
     # caller can scope to a specific version. Helps the model avoid
@@ -223,8 +237,53 @@ def paginate(text: str, max_chars: int = DEFAULT_MAX_CHARS, offset: int = 0) -> 
 FeedbackCategory = Literal["documentation", "product", "mcp_server", "other"]
 FeedbackSeverity = Literal["high", "medium", "low"]
 
-FEEDBACK_MAX_CHARS = 8000  # per field; keeps a shared instance's log bounded
+FEEDBACK_MAX_CHARS = 2000  # per field; keeps a shared instance's log bounded
+FEEDBACK_RETENTION_DAYS = 90
 _feedback_lock = threading.Lock()
+
+REDACTED = "[redacted]"
+# Scrubbing runs on at most this many characters per field, before the
+# final clip, so a huge request can't make the regexes slow.
+_SCRUB_INPUT_CHARS = 4 * FEEDBACK_MAX_CHARS
+_TOOL_NAME_MAX_CHARS = 100
+_OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+_KEY_WORDS = r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)"
+# A key word may be followed only by these, so DB_PASSWORD and secret_key
+# match but password_lifetime, max_tokens and tokenizer do not.
+_KEY_SUFFIX = r"(?:[_-]?(?:key|id|hash|value))?"
+# Applied in order. Each pattern targets a secret shape that agents might
+# paste from a user's environment; ordinary doc text (key=value settings,
+# versions, docs URLs) must pass through unchanged. Every repetition that
+# can backtrack is bounded, so the cost stays linear in the input.
+_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
+    # PEM block, up to its END line or, if cut off, to the end of the text.
+    (re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}-----"
+                r"(?:.{0,8000}?-----END [A-Z0-9 ]{1,40}-----|.*)", re.S), REDACTED),
+    (re.compile(r"\b([a-z][a-z0-9+.-]{0,31}://)[^/\s@]{1,256}@", re.I), rf"\1{REDACTED}@"),
+    (re.compile(r"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{8,}", re.I), f"Bearer {REDACTED}"),
+    # Basic credentials are base64: require a digit, +, / or = so prose
+    # ("Basic authentication") is left alone.
+    (re.compile(r"\bBasic[ \t]+(?=[A-Za-z]{0,512}[0-9+/=])[A-Za-z0-9+/]{8,512}={0,2}", re.I),
+     f"Basic {REDACTED}"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), REDACTED),
+    # NAME=value, NAME: value, "name": "value", where NAME ends in a key
+    # word: DB_PASSWORD, access_token, client_secret, MYSQL_PWD, api-key.
+    (re.compile(rf"(?<![A-Za-z0-9])([A-Za-z0-9_.-]{{0,40}}{_KEY_WORDS}{_KEY_SUFFIX})"
+                r"([\"']?[ \t]*[=:][ \t]*)"
+                r"(\"[^\"\n]{0,512}\"|'[^'\n]{0,512}'|[^\s,;}\"']{1,512})", re.I),
+     rf"\1\2{REDACTED}"),
+    (re.compile(rf"(?<![\d.]){_OCTET}(?:\.{_OCTET}){{3}}(?!\.?\d)"), REDACTED),
+]
+
+
+def scrub_secrets(text: str) -> str:
+    """Replace passwords, tokens, keys, URI credentials, PEM blocks and IPv4s.
+
+    Callers with untrusted input should cut it first (append_feedback does).
+    """
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
 
 
 def append_feedback(
@@ -239,22 +298,86 @@ def append_feedback(
 
     Used by the `give_feedback` MCP tool and by `POST /feedback`, so both
     write the same format. Returns the entry written (with its short
-    `id`). Raises OSError if the file can't be written.
+    `id`). `message`, `context` and `tool_name` are scrubbed of secrets,
+    then clipped (FEEDBACK_MAX_CHARS; 100 for tool_name). Raises OSError
+    if the file can't be written.
     """
-    def _clip(value: str | None) -> str | None:
-        return value[:FEEDBACK_MAX_CHARS] if value else value
+    def _clip(value: str | None, limit: int = FEEDBACK_MAX_CHARS) -> str | None:
+        if not value:
+            return value
+        return scrub_secrets(value[:_SCRUB_INPUT_CHARS])[:limit]
 
     entry = {
         "id": uuid.uuid4().hex[:12],
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "category": category,
         "severity": severity,
-        "tool_name": tool_name,
+        "tool_name": _clip(tool_name, _TOOL_NAME_MAX_CHARS),
         "message": _clip(message),
         "context": _clip(context),
     }
-    with _feedback_lock:
-        feedback_file.parent.mkdir(parents=True, exist_ok=True)
+    with _feedback_locked(feedback_file):
         with feedback_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
+
+
+@contextmanager
+def _feedback_locked(feedback_file: Path) -> Iterator[None]:
+    """Exclusive access to the feedback file across threads and processes.
+
+    The MCP and REST servers may share one DATA_DIR, and purge rewrites the
+    file, so appends and purges take an flock on a sibling .lock file (the
+    data file itself is replaced by purge, so it can't hold the lock).
+    Without fcntl (Windows) only threads of this process are serialised.
+    """
+    with _feedback_lock:
+        feedback_file.parent.mkdir(parents=True, exist_ok=True)
+        if fcntl is None:
+            yield
+            return
+        lock_path = feedback_file.with_name(feedback_file.name + ".lock")
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _entry_time(line: str) -> datetime | None:
+    try:
+        ts = datetime.fromisoformat(json.loads(line)["timestamp"])
+    except (ValueError, TypeError, KeyError):
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def purge_feedback(feedback_file: Path, now: datetime,
+                   days: int = FEEDBACK_RETENTION_DAYS) -> int:
+    """Drop entries older than `days`; return how many were removed.
+
+    Lines without a readable timestamp are kept. The file is rewritten
+    atomically, and only when something was removed.
+    """
+    if not feedback_file.exists():
+        return 0
+    cutoff = now - timedelta(days=days)
+    with _feedback_locked(feedback_file):
+        # surrogateescape round-trips any bytes that aren't valid UTF-8.
+        text = feedback_file.read_text(encoding="utf-8", errors="surrogateescape")
+        # Split on "\n" only: entries may hold U+2028 and other characters
+        # that str.splitlines() would also split on.
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        kept = [ln for ln in lines if (t := _entry_time(ln)) is None or t >= cutoff]
+        removed = len(lines) - len(kept)
+        if removed:
+            tmp = feedback_file.with_name(feedback_file.name + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                         stat.S_IMODE(feedback_file.stat().st_mode))
+            with open(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.write("".join(ln + "\n" for ln in kept))
+            os.replace(tmp, feedback_file)
+    return removed

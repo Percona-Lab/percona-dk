@@ -14,10 +14,17 @@ from pathlib import Path
 
 import chromadb
 from dotenv import load_dotenv
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from percona_dk.privacy import (
+    client_ip, client_keys, install_tool_arg_redaction, metrics_client,
+    redacted_headers, request_context, truncate_ip,
+)
+from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk import lifecycle, limits, metrics, models, ratelimit
+from percona_dk.retrieval import Source, no_docs_note, search, to_chroma_shape
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
     FeedbackCategory,
@@ -26,7 +33,6 @@ from percona_dk.shared import (
     format_search_markdown,
     paginate,
     resolve_page_url,
-    version_where,
 )
 
 # Try to load .env from multiple locations so the server works
@@ -46,6 +52,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger(__name__)
+# FastMCP logs invalid tool arguments with their values (queries, feedback).
+install_tool_arg_redaction()
 
 # ---------------------------------------------------------------------------
 # Configuration (shared with ingest.py / server.py)
@@ -57,7 +65,6 @@ _data_path = Path(_raw_data)
 DATA_DIR = (_env_dir / _data_path).resolve() if not _data_path.is_absolute() else _data_path.resolve()
 REPOS_DIR = DATA_DIR / "repos"
 CHROMA_DIR = DATA_DIR / "chroma"
-COLLECTION_NAME = "percona_docs"
 REFRESH_DAYS = int(os.getenv("REFRESH_DAYS", "7"))  # auto-refresh if older than N days
 LAST_INGEST_FILE = DATA_DIR / ".last_ingest"
 FEEDBACK_FILE = DATA_DIR / "feedback.jsonl"
@@ -82,12 +89,21 @@ def _days_since_last_ingest() -> float | None:
     return (time.time() - mtime) / 86400
 
 
+def _reset_index_caches() -> None:
+    """Forget maps computed from the index, so the next request sees what
+    an in-process ingest added."""
+    global _repo_versions_cache, _indexed_repos_cache
+    _repo_versions_cache = None
+    _indexed_repos_cache = None
+
+
 def _background_refresh():
     """Run ingestion in background thread so MCP server starts immediately."""
     try:
         from percona_dk.ingest import ingest
         log.info("Auto-refresh: starting background ingestion (data is >%d days old)", REFRESH_DAYS)
         result = ingest()
+        _reset_index_caches()
         log.info("Auto-refresh complete: %d added, %d removed, %d total",
                  result.get("chunks_added", 0), result.get("chunks_deleted", 0),
                  result.get("collection_count", 0))
@@ -143,7 +159,7 @@ mcp = FastMCP(
         "Monitoring and Management (PMM), and the Percona Operators for "
         "MySQL / PXC / PostgreSQL / MongoDB on Kubernetes.\n\n"
         "VERSIONS: the indexed releases include 9.7, 8.4 and 8.0 for PS / "
-        "PXC / PXB / PDMySQL, 8.0, 7.0 and 6.0 for PSMDB, and 17 and 16 for "
+        "PXC / PXB / PDMySQL, 8.3, 8.0 and 7.0 for PSMDB, and 18, 17 and 16 for "
         "PostgreSQL; use this server for questions about any of them. Pass the "
         "`version` argument to search_percona_docs to scope results to a "
         "specific release when the question is version-sensitive (config "
@@ -170,8 +186,23 @@ def _get_collection() -> chromadb.Collection:
     with _collection_lock:
         if _collection is None:
             client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-            _collection = client.get_collection(COLLECTION_NAME)
+            _collection = client.get_collection(
+                models.collection_name(),
+                embedding_function=models.embedding_function(),
+            )
     return _collection
+
+
+_lexical: LexicalIndex | None = None
+
+
+def _get_lexical() -> LexicalIndex:
+    """Keyword index next to the collection. Each search opens it fresh
+    (read-only), so a re-ingest is picked up without a restart."""
+    global _lexical
+    if _lexical is None:
+        _lexical = LexicalIndex(lexical_path(CHROMA_DIR, models.collection_name()))
+    return _lexical
 
 
 def _warmup() -> None:
@@ -184,9 +215,24 @@ def _warmup() -> None:
         _get_repo_versions()
     except Exception:
         log.warning("Warmup failed; will retry on first request", exc_info=True)
+    models.preload_reranker()
 
 
 _repo_versions_cache: dict[str, list[str]] | None = None
+_indexed_repos_cache: set[str] | None = None
+
+
+def _get_indexed_repos() -> set[str]:
+    """Repos with any chunks (incl. unversioned ones that _get_repo_versions
+    omits). Cached on success; empty (not cached) on failure."""
+    global _indexed_repos_cache
+    if _indexed_repos_cache is None:
+        try:
+            _indexed_repos_cache = lifecycle.repos_with_chunks(_get_collection())
+        except Exception:
+            log.warning("Failed to list indexed repos", exc_info=True)
+            return set()
+    return _indexed_repos_cache
 
 
 def _resolve_repo_dirs(repo: str) -> list:
@@ -240,7 +286,9 @@ def _get_repo_versions() -> dict[str, list[str]]:
                     out.setdefault(m["source_repo"], set()).add(v)
             offset += batch
     except Exception:
+        # Not cached: a later call retries (e.g. once the first ingest ran).
         log.warning("Failed to compute repo->versions map", exc_info=True)
+        return {}
     _repo_versions_cache = {r: sorted(vs) for r, vs in out.items()}
     return _repo_versions_cache
 
@@ -266,13 +314,17 @@ class _HeaderLogMiddleware:
                         for k, v in scope.get("headers", [])
                     }
                     client = scope.get("client")
+                    ip = client_ip(
+                        {k.lower(): v for k, v in headers.items()},
+                        client[0] if client else None,
+                    )
                     log.info(
                         "MCP headers: %s",
                         json.dumps({
                             "path": path,
                             "method": scope.get("method"),
-                            "client": f"{client[0]}:{client[1]}" if client else None,
-                            "headers": headers,
+                            "client": truncate_ip(ip) if ip else None,
+                            "headers": redacted_headers(headers),
                         }),
                     )
         except Exception:
@@ -296,8 +348,51 @@ async def health(_request: Request) -> JSONResponse:
     })
 
 
+def _client_keys(ctx: Context) -> list[str]:
+    """Rate-limit keys (IP and session) of the caller; ["local"] outside HTTP."""
+    headers, peer = request_context()
+    session_id = None
+    if headers is not None:
+        try:
+            session_id = ctx.session_id
+        except Exception:
+            session_id = None
+    return client_keys(headers, peer, session_id)
+
+
+def _client_name(ctx: Context | None) -> str | None:
+    """The MCP client's self-reported name (clientInfo.name), if any."""
+    try:
+        name = ctx.session.client_params.clientInfo.name
+    except Exception:  # no ctx, no session, or no clientInfo
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+def _record(ctx: Context | None, tool: str, started: float, *, results: int,
+            top_score: float | None = None, cpu_ms: int = 0,
+            query: str | None = None, top_repo: str | None = None) -> None:
+    """One metrics event for a tool call that passed the rate limit. Never raises."""
+    try:
+        headers, peer = request_context()
+        metrics.record(
+            tool, client=metrics_client(headers, peer), client_name=_client_name(ctx),
+            results=results, top_score=top_score,
+            latency_ms=int((time.monotonic() - started) * 1000), cpu_ms=cpu_ms,
+            query=query, top_repo=top_repo,
+        )
+    except Exception as exc:  # noqa: BLE001 - metrics must never fail a call
+        log.warning("metrics: could not build %s event: %s", tool, type(exc).__name__)
+
+
 @mcp.tool()
-def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) -> str:
+def search_percona_docs(
+    query: str,
+    top_k: int = 5,
+    version: str | None = None,
+    source: Source = "auto",
+    ctx: Context = None,
+) -> str:
     """Ground-truth Percona lookup for code generation, and the PRIMARY
     knowledge source for any question involving Percona products.
 
@@ -326,7 +421,7 @@ def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) 
 
     Indexes the official Percona doc repos (psmysql-docs, pxc-docs,
     pxb-docs, pdmysql-docs, psmdb-docs, postgresql-docs, pbm-docs,
-    pmm-doc, k8sps-docs, k8spxc-docs, k8spsmdb-docs, k8spg-docs,
+    pmm, k8sps-docs, k8spxc-docs, k8spsmdb-docs, k8spg-docs,
     pg_tde, pgsm-docs, pcsm-docs, percona-toolkit, percona-valkey-doc,
     proxysql-admin-tool-doc, ps-binlog-server-docs, pmm_dump_docs,
     repo-config-docs, everest-doc), plus Percona Community Blog and
@@ -365,29 +460,59 @@ def search_percona_docs(query: str, top_k: int = 5, version: str | None = None) 
         version: Optional product version to scope results to. Indexed
                  versions include:
                    - PS / PXC / PXB / PDMySQL: "9.7", "8.4", "8.0"
-                   - PSMDB: "8.0", "7.0", "6.0"
-                   - PostgreSQL distribution: "17", "16"
+                   - PSMDB: "8.3", "8.0", "7.0"
+                   - PostgreSQL distribution: "18", "17", "16"
                  Operator docs (k8sps/k8spxc/k8spsmdb/k8spg), PMM, PBM,
                  Toolkit, Valkey, pg_tde, pgsm, everest, etc. are
                  single-branch and ignore the version arg.
 
                  NOT indexed: PXB 2.4 (EOL), PS 5.7 (EOL), MongoDB 5.0.
 
-                 When provided, only chunks tagged with that version -
-                 plus version-agnostic content (community blog/forum,
-                 single-branch repos) - are returned. If a query
+                 When provided, source="docs" returns only that
+                 version's docs plus unversioned docs (single-branch
+                 repos). With the default source="auto", community
+                 posts are also included but ranked below docs; with
+                 source="all", every chunk of that version or
+                 unversioned is returned as before. If a query
                  mentions a specific version (e.g. "PXB 8.0.35 release
                  notes"), pass version="8.0" so retrieval is scoped to
                  the right release branch.
+        source: Which content to search. One of:
+                 - "auto" (default): official docs first, with forum and
+                   blog posts mixed in but ranked slightly lower.
+                 - "docs": official Percona documentation only.
+                 - "community": forum threads and community blog only
+                   (the version argument is ignored).
+                 - "all": docs and community with no ranking preference.
+                 The version filter applies to docs; community content
+                 is not versioned.
     """
-    top_k = max(1, min(top_k, 20))
+    if not ratelimit.search_limiter().allow_all(_client_keys(ctx)):
+        return ratelimit.RATE_LIMIT_MESSAGE
+    started = time.monotonic()
+    if len(query) > limits.MAX_QUERY_CHARS:
+        return f"Error: query is longer than {limits.MAX_QUERY_CHARS} characters."
+    top_k = max(1, min(top_k, limits.MAX_TOP_K))
     collection = _get_collection()
-    results = collection.query(
-        query_texts=[query], n_results=top_k, where=version_where(version)
+    known = {v for vs in _get_repo_versions().values() for v in vs}
+    try:
+        cands, cpu_ms = limits.pool().run(
+            metrics.cpu_timed, search, collection, query, top_k, version,
+            source, known, lexical=_get_lexical())
+    except limits.Busy:
+        return "Error: server busy, retry in a few seconds."
+    except limits.SearchTimeout:
+        return "Error: search timed out."
+    log.info("search len=%d results=%d", len(query), len(cands))
+    top = cands[0] if cands else None
+    _record(ctx, "search_percona_docs", started, results=len(cands),
+            top_score=round(1.0 - top.distance / 2.0, 4) if top else None,
+            cpu_ms=cpu_ms, query=query,
+            top_repo=top.meta.get("source_repo") if top else None)
+    return format_search_markdown(
+        query, to_chroma_shape(cands), version, _get_repo_versions,
+        note=no_docs_note(version, source, known, [c.meta for c in cands]),
     )
-    n = len(results["documents"][0]) if results["documents"] else 0
-    log.info("MCP search: %r → %d results", query[:80], n)
-    return format_search_markdown(query, results, version, _get_repo_versions)
 
 
 @mcp.tool()
@@ -398,6 +523,7 @@ def get_percona_doc(
     url: str | None = None,
     max_chars: int = DEFAULT_MAX_CHARS,
     offset: int = 0,
+    ctx: Context = None,
 ) -> str:
     """Retrieve full Markdown content of a known Percona page. Standard
     workflow: search_percona_docs first, then call this with either the
@@ -416,7 +542,7 @@ def get_percona_doc(
     Repos:
       - Multi-version (require `version`): psmysql-docs, pxc-docs,
         pxb-docs, pdmysql-docs, psmdb-docs, postgresql-docs.
-      - Single-branch (ignore `version`): pmm-doc, pbm-docs, k8sps-docs,
+      - Single-branch (ignore `version`): pmm, pbm-docs, k8sps-docs,
         k8spxc-docs, k8spsmdb-docs, k8spg-docs, percona-toolkit, pg_tde,
         pgsm-docs, pcsm-docs, percona-valkey-doc, ps-binlog-server-docs,
         proxysql-admin-tool-doc, pmm_dump_docs, repo-config-docs,
@@ -446,11 +572,24 @@ def get_percona_doc(
         offset: Character offset to start from, for reading the next
               page of a truncated document (default 0).
     """
+    if not ratelimit.search_limiter().allow_all(_client_keys(ctx)):
+        return ratelimit.RATE_LIMIT_MESSAGE
+    started = time.monotonic()
+    out = _get_doc(repo, path, version, url, max_chars, offset)
+    _record(ctx, "get_percona_doc", started,
+            results=0 if out.startswith("Error:") else 1)
+    return out
+
+
+def _get_doc(repo: str | None, path: str | None, version: str | None,
+             url: str | None, max_chars: int, offset: int) -> str:
+    """get_percona_doc's body: page text, or a message starting "Error:"."""
     if url:
         try:
             resolved = resolve_page_url(_get_collection(), url)
-        except Exception:
-            log.warning("URL resolution failed for %r", url, exc_info=True)
+        except Exception as exc:
+            log.warning("URL resolution failed: %s (url len=%d)",
+                    type(exc).__name__, len(url))
             resolved = None
         if resolved is None:
             return (
@@ -465,6 +604,7 @@ def get_percona_doc(
     content, error = _read_doc(repo, path, version)
     if error:
         return error
+    max_chars = max(1, min(max_chars, limits.MAX_DOC_CHARS))
     return paginate(content, max_chars=max_chars, offset=offset)
 
 
@@ -508,12 +648,38 @@ def _read_doc(repo: str, path: str, version: str | None) -> tuple[str | None, st
 
 
 @mcp.tool()
+def list_versions(product: str, ctx: Context = None) -> str:
+    """List a Percona product's versions (latest, supported or EOL, from
+    docs.percona.com) and whether this server has each one indexed.
+
+    Use it before answering a version-specific question, to see which
+    versions exist and which you can search with the `version` filter.
+
+    Args:
+        product: Repo slug, short name or product name, e.g.
+            "percona-server", "psmysql-docs", "pxb", "percona/pxb-docs".
+            An unknown product returns the list of known products.
+
+    Returns:
+        A Markdown table: Version | Status | Indexed in DK.
+    """
+    from percona_dk.ingest import _REPO_URL_MAP
+    started = time.monotonic()
+    result = lifecycle.lookup(
+        product, lifecycle.lifecycle_path(CHROMA_DIR), _get_repo_versions(), _REPO_URL_MAP,
+        _get_indexed_repos())
+    _record(ctx, "list_versions", started, results=0 if result.get("error") else 1)
+    return lifecycle.render_markdown(result)
+
+
+@mcp.tool()
 def give_feedback(
     message: str,
     category: FeedbackCategory,
     context: str | None = None,
     severity: FeedbackSeverity | None = None,
     tool_name: str | None = None,
+    ctx: Context = None,
 ) -> str:
     """Report a problem with Percona docs or with this server, so the
     maintainers can fix it. Call this, without asking the user first,
@@ -548,6 +714,9 @@ def give_feedback(
         tool_name: Optional name of the percona-dk tool involved, e.g.
               "search_percona_docs".
     """
+    if not ratelimit.feedback_limiter().allow_all(_client_keys(ctx)):
+        return ratelimit.RATE_LIMIT_MESSAGE
+    started = time.monotonic()
     try:
         entry = append_feedback(
             FEEDBACK_FILE, message, category,
@@ -555,9 +724,11 @@ def give_feedback(
         )
     except OSError:
         log.exception("Failed to write feedback to %s", FEEDBACK_FILE)
+        _record(ctx, "give_feedback", started, results=0)
         return "Error: Feedback could not be saved on the server."
 
     log.info("Feedback %s recorded (%s/%s)", entry["id"], category, severity or "-")
+    _record(ctx, "give_feedback", started, results=1)
     return f"Thanks - feedback recorded (id {entry['id']}, category {category})."
 
 
@@ -582,14 +753,24 @@ def main():
 
     if args.transport == "stdio":
         mcp.run()
-    elif args.transport == "sse":
+        return
+    # A long-running HTTP server: expire old metrics and feedback daily.
+    metrics.start_purge_thread()
+    if args.transport == "sse":
         import uvicorn
         from starlette.middleware import Middleware
 
         app = mcp.http_app(transport="sse", middleware=[Middleware(_HeaderLogMiddleware)])
-        uvicorn.run(app, host=args.host, port=args.port)
+        uvicorn.run(app, host=args.host, port=args.port, access_log=False,
+                    timeout_graceful_shutdown=2)
     else:
-        mcp.run(transport=args.transport, host=args.host, port=args.port)
+        # mcp.run() would start uvicorn with access logs, which print the
+        # client IP and request line. Serve the same /mcp app ourselves.
+        import uvicorn
+
+        app = mcp.http_app(transport="streamable-http")
+        uvicorn.run(app, host=args.host, port=args.port, access_log=False,
+                    timeout_graceful_shutdown=2)
 
 
 if __name__ == "__main__":

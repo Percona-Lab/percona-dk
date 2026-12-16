@@ -8,15 +8,26 @@ over the ingested Percona documentation corpus.
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import chromadb
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Path as PathParam
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
+from percona_dk.lexical import LexicalIndex, lexical_path
+from percona_dk import lifecycle, limits, metrics, models, ratelimit
+from percona_dk.privacy import client_keys, metrics_client
+from percona_dk.retrieval import (
+    Source,
+    no_docs_note,
+    search as run_search,
+    to_chroma_shape,
+)
 from percona_dk.shared import (
     DEFAULT_MAX_CHARS,
     FeedbackCategory,
@@ -25,7 +36,6 @@ from percona_dk.shared import (
     format_search_markdown,
     paginate,
     resolve_page_url,
-    version_where,
 )
 
 # Find .env relative to repo root so the server works regardless of cwd.
@@ -53,7 +63,6 @@ _data_path = Path(_raw_data)
 DATA_DIR = (_env_dir / _data_path).resolve() if not _data_path.is_absolute() else _data_path.resolve()
 REPOS_DIR = DATA_DIR / "repos"
 CHROMA_DIR = DATA_DIR / "chroma"
-COLLECTION_NAME = "percona_docs"
 FEEDBACK_FILE = DATA_DIR / "feedback.jsonl"
 
 # ---------------------------------------------------------------------------
@@ -83,8 +92,23 @@ def _get_collection() -> chromadb.Collection:
     with _collection_lock:
         if _collection is None:
             client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-            _collection = client.get_collection(COLLECTION_NAME)
+            _collection = client.get_collection(
+                models.collection_name(),
+                embedding_function=models.embedding_function(),
+            )
     return _collection
+
+
+_lexical: LexicalIndex | None = None
+
+
+def _get_lexical() -> LexicalIndex:
+    """Keyword index next to the collection. Each search opens it fresh
+    (read-only), so a re-ingest is picked up without a restart."""
+    global _lexical
+    if _lexical is None:
+        _lexical = LexicalIndex(lexical_path(CHROMA_DIR, models.collection_name()))
+    return _lexical
 
 
 def _warmup() -> None:
@@ -96,9 +120,24 @@ def _warmup() -> None:
         _get_repo_versions()
     except Exception:
         log.warning("Warmup failed; will retry on first request", exc_info=True)
+    models.preload_reranker()
 
 
 _repo_versions_cache: dict[str, list[str]] | None = None
+_indexed_repos_cache: set[str] | None = None
+
+
+def _get_indexed_repos() -> set[str]:
+    """Repos with any chunks (incl. unversioned ones that _get_repo_versions
+    omits). Cached on success; empty (not cached) on failure."""
+    global _indexed_repos_cache
+    if _indexed_repos_cache is None:
+        try:
+            _indexed_repos_cache = lifecycle.repos_with_chunks(_get_collection())
+        except Exception:
+            log.warning("Failed to list indexed repos", exc_info=True)
+            return set()
+    return _indexed_repos_cache
 
 
 def _get_repo_versions() -> dict[str, list[str]]:
@@ -125,7 +164,9 @@ def _get_repo_versions() -> dict[str, list[str]]:
                     out.setdefault(m["source_repo"], set()).add(v)
             offset += batch
     except Exception:
+        # Not cached: a later call retries (e.g. once the first ingest ran).
         log.warning("Failed to compute repo->versions map", exc_info=True)
+        return {}
     _repo_versions_cache = {r: sorted(vs) for r, vs in out.items()}
     return _repo_versions_cache
 
@@ -133,6 +174,7 @@ def _get_repo_versions() -> dict[str, list[str]]:
 @app.on_event("startup")
 def _on_startup() -> None:
     _warmup()
+    metrics.start_purge_thread()
 
 
 # ---------------------------------------------------------------------------
@@ -140,15 +182,24 @@ def _on_startup() -> None:
 # ---------------------------------------------------------------------------
 
 class SearchRequest(BaseModel):
-    query: str
-    top_k: int = Field(default=5, ge=1, le=50)
+    query: str = Field(max_length=limits.MAX_QUERY_CHARS)
+    top_k: int = Field(default=5, ge=1, le=limits.MAX_TOP_K)
     version: str | None = Field(
         default=None,
         description=(
-            "Optional version filter (e.g. '8.0', '8.4', '7.0'). When set, "
-            "only chunks tagged with that version - plus version-agnostic "
-            "content (community blog/forum, single-branch repos) - are "
-            "returned."
+            "Optional version filter (e.g. '8.0', '8.4', '7.0'). With "
+            "source='docs': that version's docs plus unversioned docs. With "
+            "'auto' (default): community posts are also included, ranked "
+            "below docs. With 'all': previous behaviour."
+        ),
+    )
+    source: Source = Field(
+        default="auto",
+        description=(
+            "'auto' (default) ranks official docs above forum/blog posts; "
+            "'docs' returns docs only; 'community' returns forum/blog only "
+            "(version ignored); 'all' applies no source policy. The version "
+            "filter applies to docs."
         ),
     )
 
@@ -192,16 +243,80 @@ class HealthResponse(BaseModel):
 # Endpoints
 # ---------------------------------------------------------------------------
 
+def _known_versions() -> set[str]:
+    return {v for vs in _get_repo_versions().values() for v in vs}
+
+
+def _pooled_search(*args, **kwargs) -> tuple[list, int]:
+    """run_search on the bounded pool, as (candidates, CPU ms).
+
+    Busy -> 429, timeout -> 504.
+    """
+    try:
+        return limits.pool().run(metrics.cpu_timed, run_search, *args, **kwargs)
+    except limits.Busy:
+        raise HTTPException(
+            status_code=429, detail="Server busy, retry shortly.",
+            headers={"Retry-After": "2"},
+        ) from None
+    except limits.SearchTimeout:
+        raise HTTPException(status_code=504, detail="Search timed out.") from None
+
+
+def _enforce_rate_limit(request: Request, limiter: ratelimit.RateLimiter) -> None:
+    """Raise 429 with Retry-After when this client is over its limit."""
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    peer = request.client.host if request.client else None
+    keys = client_keys(headers, peer, None)
+    if not limiter.allow_all(keys):
+        raise HTTPException(
+            status_code=429, detail="Rate limit reached, retry later.",
+            headers={"Retry-After": str(limiter.retry_after_all(keys))},
+        )
+
+
+def _limit_search(request: Request) -> None:
+    _enforce_rate_limit(request, ratelimit.search_limiter())
+
+
+def _record(request: Request, tool: str, started: float, *, results: int,
+            top_score: float | None = None, cpu_ms: int = 0,
+            query: str | None = None, top_repo: str | None = None) -> None:
+    """One metrics event for a request that passed the rate limit. Never raises."""
+    try:
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        peer = request.client.host if request.client else None
+        metrics.record(
+            tool, client=metrics_client(headers, peer), client_name="rest",
+            results=results, top_score=top_score,
+            latency_ms=int((time.monotonic() - started) * 1000), cpu_ms=cpu_ms,
+            query=query, top_repo=top_repo,
+        )
+    except Exception as exc:  # noqa: BLE001 - metrics must never fail a call
+        log.warning("metrics: could not build %s event: %s", tool, type(exc).__name__)
+
+
+def _record_search(request: Request, started: float, query: str,
+                   cands: list, cpu_ms: int) -> None:
+    top = cands[0] if cands else None
+    _record(request, "search_percona_docs", started, results=len(cands),
+            top_score=round(1.0 - top.distance / 2.0, 4) if top else None,
+            cpu_ms=cpu_ms, query=query,
+            top_repo=top.meta.get("source_repo") if top else None)
+
+
 @app.post("/search", response_model=SearchResponse)
-def search(req: SearchRequest):
+def search(req: SearchRequest, request: Request):
     """Semantic search over Percona documentation. Returns top-k ranked chunks."""
+    _limit_search(request)
+    started = time.monotonic()
     collection = _get_collection()
 
-    results = collection.query(
-        query_texts=[req.query],
-        n_results=req.top_k,
-        where=version_where(req.version),
+    cands, cpu_ms = _pooled_search(
+        collection, req.query, req.top_k, req.version, req.source,
+        _known_versions(), lexical=_get_lexical(),
     )
+    results = to_chroma_shape(cands)
 
     items: list[SearchResult] = []
     if results["documents"] and results["documents"][0]:
@@ -225,7 +340,8 @@ def search(req: SearchRequest):
                 )
             )
 
-    log.info("Search: %r → %d results", req.query[:80], len(items))
+    log.info("search len=%d results=%d", len(req.query), len(items))
+    _record_search(request, started, req.query, cands, cpu_ms)
 
     # If results span multiple versions of any repo and the caller didn't
     # already pass `version`, attach a hint listing the indexed versions
@@ -254,18 +370,30 @@ def search(req: SearchRequest):
     if repo_suggestion:
         suggestion_parts.append(repo_suggestion.strip())
 
+    note = no_docs_note(req.version, req.source, _known_versions(),
+                        [c.meta for c in cands])
+    if note:
+        suggestion_parts.insert(0, note)
     suggestion = "\n\n".join(suggestion_parts) if suggestion_parts else None
     return SearchResponse(query=req.query, results=items, suggestion=suggestion)
 
 
 @app.get("/search", response_class=PlainTextResponse)
 def search_get(
-    q: str = Query(..., min_length=1, description="Search query"),
+    request: Request,
+    q: str = Query(..., min_length=1, max_length=limits.MAX_QUERY_CHARS, description="Search query"),
     version: str | None = Query(
         default=None,
         description="Optional version filter (e.g. '8.0', '8.4', '7.0'), as for POST /search.",
     ),
     top_k: int = Query(default=5, description="Number of results (clamped to 1-20)."),
+    source: Source = Query(
+        default="auto",
+        description=(
+            "'auto' ranks docs above forum/blog; 'docs', 'community' "
+            "(version ignored) or 'all' as for POST /search."
+        ),
+    ),
 ):
     """Semantic search as Markdown, for agents that can only send GET.
 
@@ -274,15 +402,18 @@ def search_get(
 
         GET /search?q=pxc+bootstrap+first+node&version=8.4&top_k=5
     """
-    top_k = max(1, min(top_k, 20))
-    results = _get_collection().query(
-        query_texts=[q],
-        n_results=top_k,
-        where=version_where(version),
+    _limit_search(request)
+    started = time.monotonic()
+    top_k = max(1, min(top_k, limits.MAX_TOP_K))
+    known = _known_versions()
+    cands, cpu_ms = _pooled_search(_get_collection(), q, top_k, version, source,
+                                   known, lexical=_get_lexical())
+    log.info("search len=%d results=%d", len(q), len(cands))
+    _record_search(request, started, q, cands, cpu_ms)
+    body = format_search_markdown(
+        q, to_chroma_shape(cands), version, _get_repo_versions,
+        note=no_docs_note(version, source, known, [c.meta for c in cands]),
     )
-    n = len(results["documents"][0]) if results["documents"] else 0
-    log.info("GET search: %r → %d results", q[:80], n)
-    body = format_search_markdown(q, results, version, _get_repo_versions)
     return PlainTextResponse(body, media_type="text/markdown; charset=utf-8")
 
 
@@ -317,6 +448,7 @@ def _resolve_repo_dirs(repo: str) -> list:
 
 @app.get("/document")
 def get_document_by_url(
+    request: Request,
     url: str = Query(
         ..., min_length=1,
         description="A page URL as printed in a search result, e.g. "
@@ -332,10 +464,16 @@ def get_document_by_url(
     Repo, path and version are resolved from the index, so an 8.4 URL
     returns the 8.4 file. Same response shape as the path form.
     """
+    _limit_search(request)
+    return _tracked_document(request, _document_by_url, url, max_chars, offset)
+
+
+def _document_by_url(url: str, max_chars: int, offset: int) -> dict:
     try:
         resolved = resolve_page_url(_get_collection(), url)
-    except Exception:
-        log.warning("URL resolution failed for %r", url, exc_info=True)
+    except Exception as exc:
+        log.warning("URL resolution failed: %s (url len=%d)",
+                type(exc).__name__, len(url))
         resolved = None
     if resolved is None:
         raise HTTPException(
@@ -352,6 +490,7 @@ def get_document_by_url(
 
 @app.get("/document/{repo}/{path:path}")
 def get_document(
+    request: Request,
     repo: str,
     path: str,
     version: str | None = None,
@@ -369,11 +508,26 @@ def get_document(
     Content longer than `max_chars` (default 30000) is cut at a line
     break and ends with a line giving the `offset` of the next page.
     """
-    return _document_page(repo, path, version, max_chars, offset)
+    _limit_search(request)
+    return _tracked_document(request, _document_page, repo, path, version,
+                             max_chars, offset)
+
+
+def _tracked_document(request: Request, fn, *args) -> dict:
+    """Call a /document handler body and record one get_percona_doc event."""
+    started = time.monotonic()
+    try:
+        page = fn(*args)
+    except HTTPException:
+        _record(request, "get_percona_doc", started, results=0)
+        raise
+    _record(request, "get_percona_doc", started, results=1)
+    return page
 
 
 def _document_page(repo: str, path: str, version: str | None, max_chars: int, offset: int) -> dict:
     """Read one doc file and return one page of it as the /document JSON body."""
+    max_chars = max(1, min(max_chars, limits.MAX_DOC_CHARS))
     candidates = _resolve_repo_dirs(repo)
     if not candidates:
         raise HTTPException(status_code=404, detail=f"Repo '{repo}' not found in ingested repos")
@@ -426,13 +580,15 @@ def _document_page(repo: str, path: str, version: str | None, max_chars: int, of
 
 
 @app.post("/feedback", response_model=FeedbackResponse)
-def feedback(req: FeedbackRequest):
+def feedback(req: FeedbackRequest, request: Request):
     """Record an agent's report of a doc or tool problem.
 
     Appends one JSON line to DATA_DIR/feedback.jsonl, in the same format
     as the `give_feedback` MCP tool. Used by the remote shim's
     give_feedback.
     """
+    _enforce_rate_limit(request, ratelimit.feedback_limiter())
+    started = time.monotonic()
     try:
         entry = append_feedback(
             FEEDBACK_FILE, req.message, req.category,
@@ -440,9 +596,11 @@ def feedback(req: FeedbackRequest):
         )
     except OSError:
         log.exception("Failed to write feedback to %s", FEEDBACK_FILE)
+        _record(request, "give_feedback", started, results=0)
         raise HTTPException(status_code=500, detail="Feedback could not be saved on the server.")
 
     log.info("Feedback %s recorded (%s/%s)", entry["id"], req.category, req.severity or "-")
+    _record(request, "give_feedback", started, results=1)
     return FeedbackResponse(id=entry["id"], category=req.category)
 
 
@@ -465,10 +623,29 @@ def health():
 
 def main():
     """CLI entrypoint for percona-dk-server."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Percona DK REST API server")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8000, help="Bind port (default 8000)")
+    args = parser.parse_args()
+
     from percona_dk.version_check import print_version_notice
     print_version_notice()
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False)
+
+
+@app.get("/versions/{product}")
+def versions(product: str = PathParam(max_length=100)):
+    """Versions of a product (latest/supported/EOL) and whether each is indexed."""
+    from percona_dk.ingest import _REPO_URL_MAP
+    result = lifecycle.lookup(
+        product, lifecycle.lifecycle_path(CHROMA_DIR), _get_repo_versions(), _REPO_URL_MAP,
+        _get_indexed_repos())
+    if result.get("error"):
+        raise HTTPException(status_code=404, detail=lifecycle.render_markdown(result))
+    return result
 
 
 @app.get("/stats")

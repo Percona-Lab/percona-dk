@@ -225,9 +225,11 @@ def test_get_doc_paginates_large_page_by_default(corpus):
     nxt = call_tool("get_percona_doc", url=TOOLKIT, offset=int(m.group(1)))
     assert nxt.startswith(f"[Continued from character {m.group(1)} of {len(BIG_PAGE)}.]")
 
-    whole = call_tool("get_percona_doc", repo="percona-toolkit",
-                      path="docs/pt-online-schema-change.md", max_chars=1_000_000)
-    assert whole == BIG_PAGE
+    # max_chars is capped at MAX_DOC_CHARS, so a huge request is still paged.
+    big = call_tool("get_percona_doc", repo="percona-toolkit",
+                    path="docs/pt-online-schema-change.md", max_chars=1_000_000)
+    assert big.startswith(BIG_PAGE[:40000 - 100])
+    assert "[Truncated:" in big
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +258,47 @@ def test_get_search_version_scoping(corpus):
     assert "**Version:** 8.0" in text
     assert "**Version:** 8.4" not in text
     assert "Available versions" not in text  # no hint once the caller scoped
+
+
+def test_empty_results_note_same_on_every_surface(corpus, monkeypatch):
+    # source="docs" for an unindexed version with nothing to show: native
+    # MCP, GET /search and POST /search (suggestion, as the shim shows it)
+    # all carry the docs-only note.
+    monkeypatch.setattr(mcp_server, "search", lambda *a, **k: [])
+    monkeypatch.setattr(server, "run_search", lambda *a, **k: [])
+    note = "No docs are indexed for version 9.9; showing unversioned docs only."
+    tool = call_tool("search_percona_docs", query="xtrabackup", version="9.9",
+                     source="docs")
+    http = TestClient(server.app).get(
+        "/search", params={"q": "xtrabackup", "version": "9.9",
+                           "source": "docs"}).text
+    post = TestClient(server.app).post(
+        "/search", json={"query": "xtrabackup", "version": "9.9",
+                         "source": "docs"}).json()
+    assert tool.startswith(note) and http.startswith(note)
+    assert post["results"] == [] and post["suggestion"].startswith(note)
+
+
+@pytest.mark.parametrize("mod", [mcp_server, server])
+def test_repo_versions_not_cached_on_failure(corpus, monkeypatch, mod):
+    col = mod._collection
+
+    def broken():
+        raise RuntimeError("no index yet")
+    monkeypatch.setattr(mod, "_get_collection", broken)
+    assert mod._get_repo_versions() == {}
+    monkeypatch.setattr(mod, "_get_collection", lambda: col)
+    assert mod._get_repo_versions()["percona/pxb-docs"] == ["8.0", "8.4"]
+
+
+def test_background_refresh_resets_versions_cache(corpus, monkeypatch):
+    from percona_dk import ingest
+    monkeypatch.setattr(mcp_server, "_repo_versions_cache", {"stale": ["1"]})
+    monkeypatch.setattr(mcp_server, "_indexed_repos_cache", {"stale"})
+    monkeypatch.setattr(ingest, "ingest", lambda: {})
+    mcp_server._background_refresh()
+    assert "stale" not in mcp_server._get_repo_versions()
+    assert mcp_server._indexed_repos_cache is None
 
 
 def test_get_search_requires_q(corpus):
