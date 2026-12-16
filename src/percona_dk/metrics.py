@@ -31,6 +31,8 @@ from typing import Callable
 
 from dotenv import load_dotenv
 
+from percona_dk import shared
+
 log = logging.getLogger(__name__)
 
 DAY_S = 86400.0
@@ -53,7 +55,9 @@ def _data_dir() -> Path:
     return raw.resolve() if raw.is_absolute() else (env_dir / raw).resolve()
 
 
-METRICS_DB = _data_dir() / "metrics.db"
+_DATA_DIR = _data_dir()
+METRICS_DB = _DATA_DIR / "metrics.db"
+FEEDBACK_FILE = _DATA_DIR / "feedback.jsonl"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -133,8 +137,13 @@ def purge(now: float) -> None:
 
 
 def daily_purge() -> None:
-    """Everything that expires once a day."""
-    purge(time.time())
+    """Everything that expires once a day: metrics rows and old feedback."""
+    now = time.time()
+    purge(now)
+    removed = shared.purge_feedback(FEEDBACK_FILE, datetime.fromtimestamp(now, timezone.utc))
+    if removed:
+        log.info("Purged %d feedback entries older than %d days",
+                 removed, shared.FEEDBACK_RETENTION_DAYS)
 
 
 def _purge_loop() -> None:

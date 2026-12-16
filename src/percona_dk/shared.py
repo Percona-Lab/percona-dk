@@ -10,10 +10,11 @@ hints only, so the shim can use this module without loading it.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal
 
@@ -229,8 +230,31 @@ def paginate(text: str, max_chars: int = DEFAULT_MAX_CHARS, offset: int = 0) -> 
 FeedbackCategory = Literal["documentation", "product", "mcp_server", "other"]
 FeedbackSeverity = Literal["high", "medium", "low"]
 
-FEEDBACK_MAX_CHARS = 8000  # per field; keeps a shared instance's log bounded
+FEEDBACK_MAX_CHARS = 2000  # per field; keeps a shared instance's log bounded
+FEEDBACK_RETENTION_DAYS = 90
 _feedback_lock = threading.Lock()
+
+REDACTED = "[redacted]"
+_OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+# Applied in order. Each pattern targets a secret shape that agents might
+# paste from a user's environment; ordinary doc text (key=value settings,
+# versions, docs URLs) must pass through unchanged.
+_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.S), REDACTED),
+    (re.compile(r"\b([a-z][a-z0-9+.-]*://)[^/\s@]+@", re.I), rf"\1{REDACTED}@"),
+    (re.compile(r"\bBearer\s+\S+", re.I), f"Bearer {REDACTED}"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), REDACTED),
+    (re.compile(r"\b(password|passwd|pwd|secret|token|api[_-]?key)(\s*[=:]\s*)"
+                r"(\"[^\"]*\"|'[^']*'|\S+)", re.I), rf"\1\2{REDACTED}"),
+    (re.compile(rf"(?<![\d.]){_OCTET}(?:\.{_OCTET}){{3}}(?!\.?\d)"), REDACTED),
+]
+
+
+def scrub_secrets(text: str) -> str:
+    """Replace passwords, tokens, keys, URI credentials, PEM blocks and IPv4s."""
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
 
 
 def append_feedback(
@@ -245,10 +269,11 @@ def append_feedback(
 
     Used by the `give_feedback` MCP tool and by `POST /feedback`, so both
     write the same format. Returns the entry written (with its short
-    `id`). Raises OSError if the file can't be written.
+    `id`). `message` and `context` are scrubbed of secrets, then clipped
+    to FEEDBACK_MAX_CHARS. Raises OSError if the file can't be written.
     """
     def _clip(value: str | None) -> str | None:
-        return value[:FEEDBACK_MAX_CHARS] if value else value
+        return scrub_secrets(value)[:FEEDBACK_MAX_CHARS] if value else value
 
     entry = {
         "id": uuid.uuid4().hex[:12],
@@ -264,3 +289,32 @@ def append_feedback(
         with feedback_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
+
+
+def _entry_time(line: str) -> datetime | None:
+    try:
+        ts = datetime.fromisoformat(json.loads(line)["timestamp"])
+    except (ValueError, TypeError, KeyError):
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def purge_feedback(feedback_file: Path, now: datetime,
+                   days: int = FEEDBACK_RETENTION_DAYS) -> int:
+    """Drop entries older than `days`; return how many were removed.
+
+    Lines without a readable timestamp are kept. The file is rewritten
+    atomically, and only when something was removed.
+    """
+    cutoff = now - timedelta(days=days)
+    with _feedback_lock:
+        if not feedback_file.exists():
+            return 0
+        lines = feedback_file.read_text(encoding="utf-8").splitlines()
+        kept = [ln for ln in lines if (t := _entry_time(ln)) is None or t >= cutoff]
+        removed = len(lines) - len(kept)
+        if removed:
+            tmp = feedback_file.with_suffix(feedback_file.suffix + ".tmp")
+            tmp.write_text("".join(ln + "\n" for ln in kept), encoding="utf-8")
+            os.replace(tmp, feedback_file)
+    return removed
