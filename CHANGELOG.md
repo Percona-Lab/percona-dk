@@ -15,7 +15,7 @@ First stable release. Freezes the v1 MCP tool interface.
 | `list_versions` | **`product`** |
 | `give_feedback` | **`message`**, **`category`** (`documentation`, `product`, `mcp_server`, `other`), `context`, `severity`, `tool_name` |
 
-Within v1, changes are additive only: new tools, new optional parameters and new enum values. No tool or parameter is removed or renamed, no parameter becomes required, and no type changes. Tool descriptions may be reworded. `tests/contract/tools_v1.json` holds the snapshot, and `tests/test_contract.py` enforces it.
+Within v1, changes are additive only: new tools, new optional parameters, new enum values and new alternatives for a parameter's type. No tool or parameter is removed or renamed, no parameter becomes required, and no accepted value stops being accepted. Tool descriptions may be reworded. A changed default is allowed, but it changes behaviour, so it is listed here. `tests/contract/tools_v1.json` holds the snapshot, and `tests/test_contract.py` enforces it.
 
 ### Added
 

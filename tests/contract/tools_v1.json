@@ -1,7 +1,6 @@
 [
   {
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "max_chars": {
           "default": 30000,
@@ -62,7 +61,6 @@
   },
   {
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "category": {
           "enum": [
@@ -125,7 +123,6 @@
   },
   {
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "product": {
           "type": "string"
@@ -140,7 +137,6 @@
   },
   {
     "inputSchema": {
-      "additionalProperties": false,
       "properties": {
         "query": {
           "type": "string"

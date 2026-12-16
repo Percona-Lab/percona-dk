@@ -4,7 +4,9 @@ tests/contract/tools_v1.json is a snapshot of the v1 interface, sorted by
 tool name, without descriptions (wording can improve without a contract
 change). Within v1, changes must be additive: no tool or parameter may be
 removed or renamed, no parameter may become required, and no type may
-change.
+change. Allowed: new tools, new optional parameters, new enum values,
+reordered or added anyOf branches, and changed defaults (defaults are
+behaviour, so note the change in CHANGELOG.md).
 
 After an additive change (a new optional parameter or a new tool), update
 the snapshot on purpose and say so in CHANGELOG.md:
@@ -24,8 +26,12 @@ from percona_dk import mcp_server
 
 SNAPSHOT = Path(__file__).parent / "contract" / "tools_v1.json"
 V1_TOOLS = {"search_percona_docs", "get_percona_doc", "list_versions", "give_feedback"}
-# Keys that describe a schema without constraining it.
+# Keys that describe a schema without constraining it. They are stripped
+# from schema nodes only, never from a map of names such as `properties`,
+# so a parameter called `title` or `description` stays.
 _DOC_KEYS = {"description", "title", "examples"}
+_NAME_MAPS = {"properties", "$defs", "definitions", "patternProperties"}
+_UNIONS = {"anyOf", "oneOf"}
 _HOW_TO_UPDATE = (
     "If this change is intended and additive, regenerate the snapshot with "
     "`DK_UPDATE_CONTRACT=1 pytest tests/test_contract.py` and add a "
@@ -35,11 +41,31 @@ _HOW_TO_UPDATE = (
 
 
 def _strip_docs(node):
-    if isinstance(node, dict):
-        return {k: _strip_docs(v) for k, v in node.items() if k not in _DOC_KEYS}
     if isinstance(node, list):
         return [_strip_docs(v) for v in node]
-    return node
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for key, value in node.items():
+        if key in _DOC_KEYS:
+            continue
+        if key in _NAME_MAPS and isinstance(value, dict):
+            out[key] = {name: _strip_docs(sub) for name, sub in value.items()}
+        else:
+            out[key] = _strip_docs(value)
+    return out
+
+
+def normalize_schema(schema: dict) -> dict:
+    """A tool's inputSchema without docs or serializer-specific keys.
+
+    fastmcp 3 adds a top-level `"additionalProperties": false` and fastmcp 2
+    doesn't; it changes nothing for a caller sending valid arguments.
+    """
+    out = _strip_docs(copy.deepcopy(schema))
+    if out.get("additionalProperties") is False:
+        del out["additionalProperties"]
+    return out
 
 
 def current_tools() -> list[dict]:
@@ -48,8 +74,7 @@ def current_tools() -> list[dict]:
             return await c.list_tools()
     tools = asyncio.run(_list())
     return sorted(
-        ({"name": t.name, "inputSchema": _strip_docs(copy.deepcopy(t.inputSchema))}
-         for t in tools),
+        ({"name": t.name, "inputSchema": normalize_schema(t.inputSchema)} for t in tools),
         key=lambda t: t["name"],
     )
 
@@ -59,14 +84,24 @@ def _load() -> list[dict]:
 
 
 def _compatible(old, new) -> bool:
-    """True if every value `old` accepts, `new` accepts too (same shape;
-    enums may gain values)."""
+    """True if every value `old` accepts, `new` accepts too.
+
+    Conservative: the shape must stay the same, except that defaults may
+    change, enums may gain values, and anyOf/oneOf branches may be
+    reordered or added. Any other added or changed keyword counts as a
+    change, even one that only loosens.
+    """
     if isinstance(old, dict) and isinstance(new, dict):
-        if old.keys() != new.keys():
+        if old.keys() - {"default"} != new.keys() - {"default"}:
             return False
         for key, value in old.items():
+            if key == "default":
+                continue
             if key == "enum":
                 if not set(value) <= set(new[key]):
+                    return False
+            elif key in _UNIONS:
+                if not all(any(_compatible(o, n) for n in new[key]) for o in value):
                     return False
             elif not _compatible(value, new[key]):
                 return False
@@ -78,6 +113,10 @@ def _compatible(old, new) -> bool:
 
 def _by_name(tools: list[dict]) -> dict[str, dict]:
     return {t["name"]: t["inputSchema"] for t in tools}
+
+
+def _without(schema: dict, *keys: str) -> dict:
+    return {k: v for k, v in schema.items() if k not in keys}
 
 
 def additive_violations(old: list[dict], new: list[dict]) -> list[str]:
@@ -94,15 +133,17 @@ def additive_violations(old: list[dict], new: list[dict]) -> list[str]:
         for param, old_prop in old_props.items():
             if param not in new_props:
                 problems.append(f"{name}: parameter {param!r} was removed")
-                continue
-            old_type = {k: v for k, v in old_prop.items() if k != "default"}
-            new_type = {k: v for k, v in new_props[param].items() if k != "default"}
-            if not _compatible(old_type, new_type):
+            elif not _compatible(old_prop, new_props[param]):
                 problems.append(f"{name}: parameter {param!r} changed type: "
-                                f"{old_type} -> {new_type}")
+                                f"{old_prop} -> {new_props[param]}")
         newly_required = set(new_schema.get("required", [])) - set(old_schema.get("required", []))
         for param in sorted(newly_required):
             problems.append(f"{name}: parameter {param!r} is now required")
+        # Everything else: $defs (which $ref'd parameters point at), the
+        # top-level type and any other top-level keyword.
+        if not _compatible(_without(old_schema, "properties", "required"),
+                           _without(new_schema, "properties", "required")):
+            problems.append(f"{name}: schema changed outside its parameters")
     return problems
 
 
@@ -204,3 +245,45 @@ def test_changelog_starts_with_current_version():
     headings = [ln for ln in (ROOT / "CHANGELOG.md").read_text().splitlines()
                 if ln.startswith("## ")]
     assert headings and headings[0].startswith(f"## [{percona_dk.__version__}]")
+
+
+# Review follow-ups: checker coverage and serializer differences.
+
+def test_normalize_keeps_parameters_named_like_doc_keys():
+    schema = {"type": "object", "description": "d", "properties": {
+        "title": {"type": "string", "title": "Title"},
+        "description": {"type": "string", "description": "x"}}}
+    assert normalize_schema(schema) == {"type": "object", "properties": {
+        "title": {"type": "string"}, "description": {"type": "string"}}}
+
+
+def test_normalize_drops_top_level_additional_properties():
+    # fastmcp 3 emits it, fastmcp 2 doesn't; callers can't tell the difference.
+    assert normalize_schema({"type": "object", "additionalProperties": False,
+                             "properties": {}}) == {"type": "object", "properties": {}}
+
+
+def test_checker_flags_changed_defs():
+    def schema(t):
+        return [{"name": "t", "inputSchema": {
+            "type": "object", "properties": {"p": {"$ref": "#/$defs/P"}},
+            "$defs": {"P": {"type": t}}}}]
+    assert additive_violations(schema("string"), schema("string")) == []
+    assert additive_violations(schema("string"), schema("integer")) != []
+
+
+def test_checker_flags_top_level_changes():
+    old = _tool({"q": {"type": "string"}})
+    new = copy.deepcopy(old)
+    new[0]["inputSchema"]["minProperties"] = 1
+    assert additive_violations(old, new) != []
+
+
+def test_checker_allows_reordered_and_added_union_branches():
+    old = _tool({"v": {"anyOf": [{"type": "string"}, {"type": "null"}]}})
+    reordered = _tool({"v": {"anyOf": [{"type": "null"}, {"type": "string"}]}})
+    widened = _tool({"v": {"anyOf": [{"type": "string"}, {"type": "null"},
+                                     {"type": "integer"}]}})
+    assert additive_violations(old, reordered) == []
+    assert additive_violations(old, widened) == []
+    assert additive_violations(widened, old) != []
